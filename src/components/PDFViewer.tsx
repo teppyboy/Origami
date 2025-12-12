@@ -1,5 +1,5 @@
 import { useEffect, useRef, useCallback, useMemo } from 'react';
-import type { PDFDocumentProxy } from 'pdfjs-dist';
+import type { PDFiumDocument } from '@/lib/pdfium';
 import { renderPage, renderTextLayer } from '../utils/pdfHelpers';
 import { cn } from '@/lib/utils';
 
@@ -16,7 +16,7 @@ const PAGE_GAP = 8;
 
 interface PDFViewerProps {
   // Chunk-based document access
-  getPageDocument: (page: number) => PDFDocumentProxy | null;
+  getPageDocument: (page: number) => PDFiumDocument | null;
   getLocalPageNumber: (globalPage: number) => number;
   totalPages: number;
   // Navigation
@@ -192,8 +192,9 @@ export function PDFViewer({
 
     // Set up polling retry for pages waiting for chunks to load
     // This handles the case where chunkLoadVersion hasn't updated yet
+    // Use longer timeout since chunk loading can take several minutes for large chunks
     let retryCount = 0;
-    const maxRetries = 50; // 50 * 200ms = 10 seconds max wait
+    const maxRetries = 300; // 300 * 1000ms = 5 minutes max wait (matches chunk load timeout)
     
     const pollForChunks = () => {
       if (isCancelled) return;
@@ -207,17 +208,18 @@ export function PDFViewer({
       
       if (stillPending.length > 0 && retryCount < maxRetries) {
         retryCount++;
-        if (retryCount % 5 === 0) { // Log every ~1 second
-          console.log(`[PDFViewer] Still waiting for ${stillPending.length} pages to render (attempt ${retryCount})`);
+        if (retryCount % 10 === 0) { // Log every ~10 seconds
+          console.log(`[PDFViewer] Still waiting for ${stillPending.length} pages to render (attempt ${retryCount}/${maxRetries}, ${(maxRetries - retryCount)}s remaining)`);
         }
         
+        // Try to render each pending page - this will trigger chunk loading if needed
         stillPending.forEach((pageNum) => {
           renderPageContent(pageNum);
         });
         
-        setTimeout(pollForChunks, 200);
+        setTimeout(pollForChunks, 1000);
       } else if (stillPending.length > 0) {
-        console.warn(`[PDFViewer] Gave up waiting for ${stillPending.length} pages after ${maxRetries} attempts`);
+        console.warn(`[PDFViewer] Gave up waiting for ${stillPending.length} pages after ${maxRetries} seconds`);
       }
     };
     

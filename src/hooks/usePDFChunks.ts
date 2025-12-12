@@ -1,11 +1,41 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { getDocument, PDFDocumentProxy } from 'pdfjs-dist';
-import workerSrc from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { GlobalWorkerOptions } from 'pdfjs-dist';
+import { readFile } from '@tauri-apps/plugin-fs';
+import { PDFiumDocument, initializePdfium } from '@/lib/pdfium';
 
-// Set up PDF.js worker
-GlobalWorkerOptions.workerSrc = workerSrc;
+// Helper: invoke with timeout
+async function invokeWithTimeout<T>(
+  cmd: string,
+  args: Record<string, unknown>,
+  timeoutMs: number
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let completed = false;
+    
+    const timeout = setTimeout(() => {
+      if (!completed) {
+        completed = true;
+        reject(new Error(`Invoke '${cmd}' timed out after ${timeoutMs}ms`));
+      }
+    }, timeoutMs);
+    
+    invoke<T>(cmd, args)
+      .then((result) => {
+        if (!completed) {
+          completed = true;
+          clearTimeout(timeout);
+          resolve(result);
+        }
+      })
+      .catch((err) => {
+        if (!completed) {
+          completed = true;
+          clearTimeout(timeout);
+          reject(err);
+        }
+      });
+  });
+}
 
 export interface ChunkInfo {
   totalPages: number;
@@ -16,7 +46,7 @@ export interface ChunkInfo {
 
 interface LoadedChunk {
   chunkIndex: number;
-  document: PDFDocumentProxy;
+  document: PDFiumDocument;
   startPage: number;
   endPage: number;
 }
@@ -32,14 +62,15 @@ interface UsePDFChunksReturn {
   
   // Actions
   initializePDF: (file: File, filePath?: string) => Promise<void>;
-  getPageDocument: (page: number) => PDFDocumentProxy | null;
+  getPageDocument: (page: number) => PDFiumDocument | null;
   getLocalPageNumber: (globalPage: number) => number;
   updateCurrentPage: (page: number) => void;
   cleanup: () => Promise<void>;
 }
 
 // Maximum chunks to keep in memory (matches backend MAX_CACHED_CHUNKS)
-const MAX_CACHED_CHUNKS_FRONTEND = 16;
+// Set to 8 for lower memory usage
+const MAX_CACHED_CHUNKS_FRONTEND = 8;
 
 /**
  * Evict chunks furthest from current chunk on the frontend
@@ -81,6 +112,22 @@ export function usePDFChunks(): UsePDFChunksReturn {
   const currentChunkIndex = useRef<number>(0);
   const isLoadingChunk = useRef<Set<number>>(new Set());
   const isBackgroundLoading = useRef<boolean>(false);
+  
+  // Track when loading started for each chunk (to detect stuck loads)
+  const loadingStartTime = useRef<Map<number, number>>(new Map());
+  
+  // Maximum time a chunk load can run before we consider it stuck (IPC hung)
+  // This should be slightly longer than the invoke timeout to catch truly stuck loads
+  const MAX_LOAD_TIME_MS = 150000; // 2.5 minutes (invoke timeout is 2 min with 3 retries)
+  
+  // Track failed chunks with last attempt time for retry backoff
+  const failedChunks = useRef<Map<number, { attempts: number; lastAttempt: number }>>(new Map());
+  
+  // Minimum time to wait before retrying a failed chunk (exponential backoff)
+  const getRetryDelay = (attempts: number): number => {
+    // 5s, 10s, 20s, 40s, 60s max
+    return Math.min(5000 * Math.pow(2, attempts - 1), 60000);
+  };
   
   // Store chunkInfo in ref to avoid callback recreation
   const chunkInfoRef = useRef<ChunkInfo | null>(null);
@@ -124,47 +171,83 @@ export function usePDFChunks(): UsePDFChunksReturn {
       return loadedChunks.current.get(chunkIndex)!;
     }
 
-    // Already loading
+    // Already loading - wait with timeout
     if (isLoadingChunk.current.has(chunkIndex)) {
-      // Wait for it to finish
+      console.log(`[usePDFChunks] Chunk ${chunkIndex} already loading, waiting...`);
       return new Promise((resolve) => {
+        let waitCount = 0;
+        const maxWait = 120; // 120 * 500ms = 60 seconds max wait
         const checkInterval = setInterval(() => {
+          waitCount++;
           if (loadedChunks.current.has(chunkIndex)) {
+            console.log(`[usePDFChunks] Chunk ${chunkIndex} finished loading after ${waitCount * 500}ms wait`);
             clearInterval(checkInterval);
             resolve(loadedChunks.current.get(chunkIndex)!);
-          }
-          if (!isLoadingChunk.current.has(chunkIndex) && !loadedChunks.current.has(chunkIndex)) {
+          } else if (!isLoadingChunk.current.has(chunkIndex)) {
+            console.warn(`[usePDFChunks] Chunk ${chunkIndex} stopped loading but not in cache - load failed`);
             clearInterval(checkInterval);
             resolve(null);
+          } else if (waitCount >= maxWait) {
+            console.error(`[usePDFChunks] Timeout waiting for chunk ${chunkIndex} after ${maxWait * 500}ms`);
+            clearInterval(checkInterval);
+            // Force remove from loading set so it can be retried
+            isLoadingChunk.current.delete(chunkIndex);
+            loadingStartTime.current.delete(chunkIndex);
+            resolve(null);
           }
-        }, 50);
+        }, 500);
       });
     }
 
     isLoadingChunk.current.add(chunkIndex);
+    loadingStartTime.current.set(chunkIndex, Date.now());
 
     try {
       console.log(`[usePDFChunks] Loading chunk ${chunkIndex}...`);
       
-      // Get chunk from backend - Tauri 2.x returns Vec<u8> as ArrayBuffer
-      console.log(`[usePDFChunks] Invoking get_pdf_chunk for chunk ${chunkIndex}...`);
-      const chunkBuffer: ArrayBuffer = await invoke('get_pdf_chunk', { chunkIndex });
-      const sizeMB = (chunkBuffer.byteLength / 1024 / 1024).toFixed(2);
-      console.log(`[usePDFChunks] Chunk ${chunkIndex} received from backend: ${chunkBuffer.byteLength} bytes (${sizeMB} MB)`);
+      let bytes: Uint8Array;
       
-      // Warn if chunk is very large
-      if (chunkBuffer.byteLength > 50 * 1024 * 1024) { // > 50MB
-        console.warn(`[usePDFChunks] Chunk ${chunkIndex} is very large (${sizeMB} MB), PDF.js may take time to parse`);
+      // First, try file-based transfer for large chunks
+      // This bypasses Tauri IPC size limits
+      try {
+        console.log(`[usePDFChunks] Trying file-based transfer for chunk ${chunkIndex}...`);
+        const filePath = await invoke<string>('get_pdf_chunk_as_file', { chunkIndex });
+        
+        if (filePath && filePath.length > 0) {
+          // Large chunk - read from file
+          console.log(`[usePDFChunks] Chunk ${chunkIndex} is large, reading from file: ${filePath}`);
+          bytes = await readFile(filePath);
+          console.log(`[usePDFChunks] Chunk ${chunkIndex} read from file: ${bytes.length} bytes (${(bytes.length / 1024 / 1024).toFixed(2)} MB)`);
+        } else {
+          // Small chunk - use direct IPC transfer
+          console.log(`[usePDFChunks] Chunk ${chunkIndex} is small, using direct IPC...`);
+          const chunkBuffer = await invoke<ArrayBuffer>('get_pdf_chunk', { chunkIndex });
+          bytes = new Uint8Array(chunkBuffer);
+          console.log(`[usePDFChunks] Chunk ${chunkIndex} received via IPC: ${bytes.length} bytes`);
+        }
+      } catch (err) {
+        // Fallback: try direct IPC (for backward compatibility or if file transfer fails)
+        console.warn(`[usePDFChunks] File-based transfer failed for chunk ${chunkIndex}, trying direct IPC:`, err);
+        
+        const CHUNK_TIMEOUT_MS = 60000; // 1 minute timeout
+        const chunkBuffer = await invokeWithTimeout<ArrayBuffer>(
+          'get_pdf_chunk',
+          { chunkIndex },
+          CHUNK_TIMEOUT_MS
+        );
+        bytes = new Uint8Array(chunkBuffer);
+        console.log(`[usePDFChunks] Chunk ${chunkIndex} received via fallback IPC: ${bytes.length} bytes`);
       }
       
-      const bytes = new Uint8Array(chunkBuffer);
+      // Initialize PDFium if not already done
+      await initializePdfium();
       
-      // Load with PDF.js - this can be slow for large chunks
-      console.log(`[usePDFChunks] Loading chunk ${chunkIndex} with PDF.js...`);
+      // Load with PDFium
+      console.log(`[usePDFChunks] Loading chunk ${chunkIndex} with PDFium...`);
       const startTime = performance.now();
-      const document = await getDocument({ data: bytes }).promise;
+      const document = await PDFiumDocument.load(bytes);
       const parseTime = ((performance.now() - startTime) / 1000).toFixed(2);
-      console.log(`[usePDFChunks] Chunk ${chunkIndex} PDF.js document created in ${parseTime}s, numPages: ${document.numPages}`);
+      console.log(`[usePDFChunks] Chunk ${chunkIndex} PDFium document created in ${parseTime}s, numPages: ${document.numPages}`);
       
       const { start, end } = getChunkPageRange(chunkIndex);
       const chunk: LoadedChunk = {
@@ -177,6 +260,9 @@ export function usePDFChunks(): UsePDFChunksReturn {
       loadedChunks.current.set(chunkIndex, chunk);
       console.log(`[usePDFChunks] Chunk ${chunkIndex} loaded and cached (pages ${start}-${end})`);
       
+      // Clear from failed chunks if it was there
+      failedChunks.current.delete(chunkIndex);
+      
       // Notify that a new chunk is available
       console.log(`[usePDFChunks] Incrementing chunkLoadVersion for chunk ${chunkIndex}...`);
       setChunkLoadVersion(v => {
@@ -187,9 +273,19 @@ export function usePDFChunks(): UsePDFChunksReturn {
       return chunk;
     } catch (err) {
       console.error(`[usePDFChunks] Failed to load chunk ${chunkIndex}:`, err);
+      
+      // Track failed chunk for retry backoff
+      const existing = failedChunks.current.get(chunkIndex);
+      failedChunks.current.set(chunkIndex, {
+        attempts: (existing?.attempts ?? 0) + 1,
+        lastAttempt: Date.now(),
+      });
+      console.log(`[usePDFChunks] Chunk ${chunkIndex} marked as failed (attempt ${failedChunks.current.get(chunkIndex)!.attempts})`);
+      
       return null;
     } finally {
       isLoadingChunk.current.delete(chunkIndex);
+      loadingStartTime.current.delete(chunkIndex);
     }
   }, [getChunkPageRange]);
 
@@ -262,42 +358,48 @@ export function usePDFChunks(): UsePDFChunksReturn {
       await loadChunk(0);
       currentChunkIndex.current = 0;
       
-      // Preload a few nearby chunks for smooth initial navigation
-      // Don't load ALL chunks - load on demand as user navigates
+      // Mark as ready immediately after chunk 0 loads - don't wait for preloading
+      setIsLoading(false);
+      console.log('[usePDFChunks] PDF ready for display with chunk 0');
+      
+      // Preload remaining chunks (up to MAX_CACHED_CHUNKS_FRONTEND - 1) in background
       const preloadCount = Math.min(MAX_CACHED_CHUNKS_FRONTEND - 1, chunkInfoData.numChunks - 1);
       if (preloadCount > 0) {
-        console.log(`[usePDFChunks] Preloading ${preloadCount} nearby chunks...`);
+        console.log(`[usePDFChunks] Preloading ${preloadCount} nearby chunks in background...`);
         const preloadChunks = Array.from({ length: preloadCount }, (_, i) => i + 1);
         
-        try {
-          // Tauri 2.x returns Vec<u8> as ArrayBuffer in HashMap
-          const chunkDataMap: Record<number, ArrayBuffer> = await invoke('get_pdf_chunks_parallel', { 
-            chunkIndices: preloadChunks,
-            currentChunk: 0
-          });
-          
-          for (const [indexStr, chunkBuffer] of Object.entries(chunkDataMap)) {
-            const chunkIndex = parseInt(indexStr, 10);
-            if (loadedChunks.current.has(chunkIndex)) continue;
-            
-            const bytes = new Uint8Array(chunkBuffer);
-            
-            const document = await getDocument({ data: bytes }).promise;
-            const { start, end } = getChunkPageRange(chunkIndex);
-            
-            loadedChunks.current.set(chunkIndex, {
-              chunkIndex,
-              document,
-              startPage: start,
-              endPage: end,
+        // Fire and forget - don't await
+        (async () => {
+          try {
+            // Tauri 2.x returns Vec<u8> as ArrayBuffer in HashMap
+            const chunkDataMap: Record<number, ArrayBuffer> = await invoke('get_pdf_chunks_parallel', { 
+              chunkIndices: preloadChunks,
+              currentChunk: 0
             });
-            console.log(`[usePDFChunks] Preloaded chunk ${chunkIndex} (pages ${start}-${end})`);
+            
+            for (const [indexStr, chunkBuffer] of Object.entries(chunkDataMap)) {
+              const chunkIndex = parseInt(indexStr, 10);
+              if (loadedChunks.current.has(chunkIndex)) continue;
+              
+              const bytes = new Uint8Array(chunkBuffer);
+              
+              const document = await PDFiumDocument.load(bytes);
+              const { start, end } = getChunkPageRange(chunkIndex);
+              
+              loadedChunks.current.set(chunkIndex, {
+                chunkIndex,
+                document,
+                startPage: start,
+                endPage: end,
+              });
+              console.log(`[usePDFChunks] Preloaded chunk ${chunkIndex} (pages ${start}-${end})`);
+            }
+            
+            setChunkLoadVersion(v => v + 1);
+          } catch (err) {
+            console.error('[usePDFChunks] Failed to preload chunks:', err);
           }
-          
-          setChunkLoadVersion(v => v + 1);
-        } catch (err) {
-          console.error('[usePDFChunks] Failed to preload chunks:', err);
-        }
+        })();
       }
       
     } catch (err) {
@@ -309,12 +411,51 @@ export function usePDFChunks(): UsePDFChunksReturn {
     }
   }, [loadChunk, unloadChunk, getChunkPageRange]);
 
-  // Get the PDFDocumentProxy for a specific global page
-  const getPageDocument = useCallback((page: number): PDFDocumentProxy | null => {
+  // Get the PDFiumDocument for a specific global page
+  // Returns null if chunk isn't loaded yet, and triggers a load
+  const getPageDocument = useCallback((page: number): PDFiumDocument | null => {
     const chunkIndex = getChunkForPage(page);
     const chunk = loadedChunks.current.get(chunkIndex);
-    return chunk?.document ?? null;
-  }, [getChunkForPage]);
+    
+    if (!chunk) {
+      // Chunk not loaded - check if we should trigger a load
+      const isCurrentlyLoading = isLoadingChunk.current.has(chunkIndex);
+      
+      if (isCurrentlyLoading) {
+        // Check if the load has been running too long (stuck)
+        const startTime = loadingStartTime.current.get(chunkIndex);
+        if (startTime && (Date.now() - startTime) > MAX_LOAD_TIME_MS) {
+          console.warn(`[usePDFChunks] getPageDocument(${page}) - chunk ${chunkIndex} load appears stuck (${Math.round((Date.now() - startTime) / 1000)}s), forcing retry`);
+          // Force clear the loading state to allow retry
+          isLoadingChunk.current.delete(chunkIndex);
+          loadingStartTime.current.delete(chunkIndex);
+          // Fall through to trigger a new load
+        } else {
+          // Load is in progress and not stuck, just wait
+          return null;
+        }
+      }
+      
+      // Check if this chunk previously failed and respect retry backoff
+      const failedInfo = failedChunks.current.get(chunkIndex);
+      if (failedInfo) {
+        const timeSinceLastAttempt = Date.now() - failedInfo.lastAttempt;
+        const retryDelay = getRetryDelay(failedInfo.attempts);
+        
+        if (timeSinceLastAttempt < retryDelay) {
+          // Still in backoff period, don't retry yet
+          return null;
+        }
+        console.log(`[usePDFChunks] getPageDocument(${page}) - chunk ${chunkIndex} failed ${failedInfo.attempts} times, retrying after ${retryDelay}ms backoff`);
+      } else if (!isCurrentlyLoading) {
+        console.log(`[usePDFChunks] getPageDocument(${page}) - chunk ${chunkIndex} not loaded, triggering load`);
+      }
+      loadChunk(chunkIndex);
+      return null;
+    }
+    
+    return chunk.document;
+  }, [getChunkForPage, loadChunk]);
 
   // Convert global page number to local page number within chunk
   const getLocalPageNumber = useCallback((globalPage: number): number => {

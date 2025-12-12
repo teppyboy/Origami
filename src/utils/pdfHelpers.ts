@@ -1,97 +1,100 @@
-import * as pdfjsLib from 'pdfjs-dist';
-import workerSrc from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+﻿/**
+ * PDF rendering helpers using PDFium WebAssembly
+ * Provides functions for page rendering and text extraction
+ */
 
-// Set up the worker using local bundled file
-pdfjsLib.GlobalWorkerOptions.workerSrc = workerSrc;
+import { PDFiumDocument } from '@/lib/pdfium';
 
-export async function loadPDFDocument(source: string | ArrayBuffer): Promise<pdfjsLib.PDFDocumentProxy> {
-  const loadingTask = pdfjsLib.getDocument(source);
-  return await loadingTask.promise;
-}
-
+/**
+ * Render a page from a PDFiumDocument to a canvas
+ */
 export function renderPage(
-  pdfDocument: pdfjsLib.PDFDocumentProxy,
+  pdfDocument: PDFiumDocument,
   pageNumber: number,
   canvas: HTMLCanvasElement,
   scale: number = 1.5
 ): { promise: Promise<void>; cancel: () => void } {
   let isCancelled = false;
-  let renderTask: any = null;
 
   const promise = (async () => {
-    const page = await pdfDocument.getPage(pageNumber);
     if (isCancelled) return;
-
-    const viewport = page.getViewport({ scale });
-
-    const context = canvas.getContext('2d');
-    if (!context) {
-      throw new Error('Could not get canvas context');
+    const pageIndex = pageNumber - 1;
+    if (isCancelled) return;
+    try {
+      pdfDocument.renderPageToCanvas(pageIndex, canvas, scale);
+    } catch (error) {
+      if (!isCancelled) {
+        console.error(`Error rendering page ${pageNumber}:`, error);
+        throw error;
+      }
     }
-
-    canvas.height = viewport.height;
-    canvas.width = viewport.width;
-
-    const renderContext = {
-      canvasContext: context,
-      viewport: viewport,
-      canvas: canvas,
-    };
-
-    renderTask = page.render(renderContext);
-    await renderTask.promise;
   })();
 
   return {
     promise,
     cancel: () => {
       isCancelled = true;
-      if (renderTask) {
-        renderTask.cancel();
-      }
     }
   };
 }
 
+/**
+ * Get text content from a page
+ */
 export async function getPageTextContent(
-  pdfDocument: pdfjsLib.PDFDocumentProxy,
+  pdfDocument: PDFiumDocument,
   pageNumber: number
 ): Promise<string> {
-  const page = await pdfDocument.getPage(pageNumber);
-  const textContent = await page.getTextContent();
-
-  return textContent.items
-    .map((item) => ('str' in item ? item.str : ''))
-    .join(' ');
+  const pageIndex = pageNumber - 1;
+  return pdfDocument.extractPageText(pageIndex);
 }
 
+/**
+ * Render text layer for text selection
+ */
 export async function renderTextLayer(
-  pdfDocument: pdfjsLib.PDFDocumentProxy,
+  pdfDocument: PDFiumDocument,
   pageNumber: number,
   textLayerDiv: HTMLDivElement,
   scale: number = 1.5
 ): Promise<void> {
-  const page = await pdfDocument.getPage(pageNumber);
-  const viewport = page.getViewport({ scale });
-  const textContent = await page.getTextContent();
-
-  // Clear existing text layer
+  const pageIndex = pageNumber - 1;
+  const { width, height } = pdfDocument.getPageDimensions(pageIndex);
+  const scaledWidth = Math.ceil(width * scale);
+  const scaledHeight = Math.ceil(height * scale);
+  
   textLayerDiv.innerHTML = '';
-  textLayerDiv.style.width = `${viewport.width}px`;
-  textLayerDiv.style.height = `${viewport.height}px`;
-
-  // Use PDF.js text layer rendering
-  const { TextLayer } = await import('pdfjs-dist');
-
-  const textLayer = new TextLayer({
-    textContentSource: textContent,
-    container: textLayerDiv,
-    viewport: viewport,
-  });
-
-  await textLayer.render();
+  textLayerDiv.style.width = `${scaledWidth}px`;
+  textLayerDiv.style.height = `${scaledHeight}px`;
+  
+  const text = pdfDocument.extractPageText(pageIndex);
+  
+  if (!text || text.trim().length === 0) {
+    return;
+  }
+  
+  const textSpan = window.document.createElement('span');
+  textSpan.style.position = 'absolute';
+  textSpan.style.top = '0';
+  textSpan.style.left = '0';
+  textSpan.style.width = '100%';
+  textSpan.style.height = '100%';
+  textSpan.style.fontSize = `${12 * scale}px`;
+  textSpan.style.lineHeight = '1.2';
+  textSpan.style.whiteSpace = 'pre-wrap';
+  textSpan.style.wordBreak = 'break-word';
+  textSpan.style.overflow = 'hidden';
+  textSpan.style.color = 'transparent';
+  textSpan.style.userSelect = 'text';
+  textSpan.style.pointerEvents = 'auto';
+  textSpan.textContent = text;
+  
+  textLayerDiv.appendChild(textSpan);
 }
 
+/**
+ * Convert a File to ArrayBuffer
+ */
 export function fileToArrayBuffer(file: File): Promise<ArrayBuffer> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -105,4 +108,12 @@ export function fileToArrayBuffer(file: File): Promise<ArrayBuffer> {
     reader.onerror = () => reject(reader.error);
     reader.readAsArrayBuffer(file);
   });
+}
+
+/**
+ * Load a PDF document from various sources
+ */
+export async function loadPDFDocument(source: Uint8Array | ArrayBuffer): Promise<PDFiumDocument> {
+  const data = source instanceof ArrayBuffer ? new Uint8Array(source) : source;
+  return PDFiumDocument.load(data);
 }

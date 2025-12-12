@@ -14,15 +14,17 @@ export function usePDFDocument() {
     setState((prev) => ({ ...prev, isLoading: true, error: null }));
     
     try {
-      let pdfSource: string | ArrayBuffer;
+      let pdfData: ArrayBuffer;
       
       if (source instanceof File) {
-        pdfSource = await fileToArrayBuffer(source);
+        pdfData = await fileToArrayBuffer(source);
       } else {
-        pdfSource = source;
+        // Fetch URL and get as ArrayBuffer
+        const response = await fetch(source);
+        pdfData = await response.arrayBuffer();
       }
       
-      const document = await loadPDFDocument(pdfSource);
+      const document = await loadPDFDocument(pdfData);
       
       setState({
         document,

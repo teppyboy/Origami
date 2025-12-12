@@ -1,7 +1,7 @@
-import type * as pdfjsLib from 'pdfjs-dist';
+import type { PDFiumDocument } from '@/lib/pdfium';
 
 export interface PDFDocumentState {
-  document: pdfjsLib.PDFDocumentProxy | null;
+  document: PDFiumDocument | null;
   numPages: number;
   isLoading: boolean;
   error: string | null;

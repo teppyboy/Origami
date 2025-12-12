@@ -13,13 +13,16 @@ use std::process::Command;
 use std::sync::Arc;
 
 /// Number of pages per chunk
-const CHUNK_SIZE: u32 = 128;
+/// Reduced to 32 pages to keep chunk sizes under Tauri IPC limits (~50MB target)
+/// The image-heavy section around page 4757 has ~2.3MB per page, so 32 pages ≈ 75MB
+const CHUNK_SIZE: u32 = 32;
 
 /// Threshold for preloading next chunk (pages before end of current chunk)
-const PRELOAD_THRESHOLD: u32 = 8;
+const PRELOAD_THRESHOLD: u32 = 4;
 
 /// Maximum number of chunks to keep in memory (sliding window)
-const MAX_CACHED_CHUNKS: usize = 16;
+/// Set to 8 for lower memory usage
+const MAX_CACHED_CHUNKS: usize = 8;
 
 /// Path to qpdf executable
 const QPDF_FALLBACK_PATH: &str = r"C:\Program Files\qpdf 12.2.0\bin\qpdf.exe";
@@ -672,6 +675,76 @@ async fn get_pdf_chunk(chunk_index: u32) -> Result<Vec<u8>, String> {
     Ok(chunk_data)
 }
 
+/// Threshold for using file-based transfer (50MB)
+const FILE_TRANSFER_THRESHOLD: usize = 50 * 1024 * 1024;
+
+/// Get a specific chunk of the PDF, writing to file if too large for IPC
+/// Returns the file path for large chunks, or empty string for small chunks (use get_pdf_chunk)
+#[tauri::command]
+async fn get_pdf_chunk_as_file(chunk_index: u32) -> Result<String, String> {
+    println!("[Rust] get_pdf_chunk_as_file called for chunk {}", chunk_index);
+
+    // First check if already cached
+    let chunk_data = {
+        let cache_guard = CHUNK_CACHE.read();
+        let cache = cache_guard
+            .as_ref()
+            .ok_or_else(|| "No PDF loaded. Call init_pdf_chunks first.".to_string())?;
+
+        if chunk_index >= cache.num_chunks {
+            return Err(format!(
+                "Chunk index {} out of range (0-{})",
+                chunk_index,
+                cache.num_chunks - 1
+            ));
+        }
+
+        cache.chunks.get(&chunk_index).cloned()
+    };
+
+    let chunk_data = match chunk_data {
+        Some(data) => data,
+        None => {
+            // Extract the chunk
+            let data = tauri::async_runtime::spawn_blocking(move || {
+                extract_chunk(chunk_index)
+            })
+            .await
+            .map_err(|e| format!("Task join error: {}", e))??;
+
+            // Cache the chunk
+            {
+                let mut cache = CHUNK_CACHE.write();
+                if let Some(ref mut c) = *cache {
+                    c.chunks.insert(chunk_index, data.clone());
+                }
+            }
+            data
+        }
+    };
+
+    // Check if chunk is large enough to need file-based transfer
+    if chunk_data.len() < FILE_TRANSFER_THRESHOLD {
+        println!("[Rust] Chunk {} is small ({} bytes), use get_pdf_chunk instead", chunk_index, chunk_data.len());
+        return Ok(String::new()); // Empty string means use get_pdf_chunk
+    }
+
+    // Write to temp file
+    let temp_dir = std::env::temp_dir();
+    let temp_file = temp_dir.join(format!("origami_chunk_{}.pdf", chunk_index));
+    let temp_path = temp_file.to_string_lossy().to_string();
+
+    std::fs::write(&temp_file, &chunk_data)
+        .map_err(|e| format!("Failed to write chunk to file: {}", e))?;
+
+    println!(
+        "[Rust] Chunk {} written to file: {} ({} bytes)",
+        chunk_index, temp_path, chunk_data.len()
+    );
+
+    Ok(temp_path)
+}
+
 /// Get multiple chunks in parallel (0-indexed)
 /// Uses sliding window cache - only keeps MAX_CACHED_CHUNKS chunks nearest to current_chunk
 /// Returns raw bytes for efficient Tauri 2.x binary transfer
@@ -1064,12 +1137,14 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_fs::init())
         .invoke_handler(tauri::generate_handler![
             greet,
             // Chunk-based loading
             init_pdf_chunks,
             init_pdf_from_path,
             get_pdf_chunk,
+            get_pdf_chunk_as_file,
             get_pdf_chunks_parallel,
             unload_chunk,
             get_chunk_for_page,

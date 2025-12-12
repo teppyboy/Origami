@@ -1,5 +1,5 @@
 import { useEffect, useRef, useCallback, useState, useMemo } from 'react';
-import type * as pdfjsLib from 'pdfjs-dist';
+import type { PDFiumDocument } from '@/lib/pdfium';
 import { renderPage } from '../utils/pdfHelpers';
 import { cn } from '@/lib/utils';
 
@@ -12,7 +12,7 @@ const VIRTUAL_BUFFER = 5;
 
 interface SidebarProps {
   totalPages: number;
-  getPageDocument: (pageNum: number) => pdfjsLib.PDFDocumentProxy | null;
+  getPageDocument: (pageNum: number) => PDFiumDocument | null;
   getLocalPageNumber: (pageNum: number) => number;
   currentPage: number;
   onPageSelect: (page: number) => void;

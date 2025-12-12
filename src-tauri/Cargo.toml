@@ -43,6 +43,7 @@ parking_lot = "0.12"
 # Base64 encoding for efficient binary transfer
 base64 = "0.22"
 tauri-plugin-dialog = "2.4.2"
+tauri-plugin-fs = "2"
 
 [profile.release]
 # Enable LTO for better cross-crate optimization
