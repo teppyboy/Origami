@@ -4,7 +4,11 @@ import { renderPage } from '../utils/pdfHelpers';
 import { cn } from '@/lib/utils';
 
 // Number of pages to preload around current page
-const PRELOAD_RANGE = 5;
+const PRELOAD_RANGE = 10;
+// Estimated thumbnail height including padding
+const THUMBNAIL_HEIGHT = 120; // Approximate height per thumbnail item
+// Virtualization buffer
+const VIRTUAL_BUFFER = 5;
 
 interface SidebarProps {
   totalPages: number;
@@ -64,40 +68,34 @@ export function Sidebar({ totalPages, getPageDocument, getLocalPageNumber, curre
     renderedPages.current.clear();
   }, [totalPages]);
 
-  // Set up Intersection Observer to track visible thumbnails
+  // Track visible pages based on scroll position (faster than IntersectionObserver for virtualization)
   useEffect(() => {
     if (!containerRef.current || !isOpen) return;
 
-    const observer = new IntersectionObserver(
-      (entries) => {
-        setVisiblePages(prev => {
-          const newVisible = new Set(prev);
-          entries.forEach(entry => {
-            const pageNum = parseInt(entry.target.getAttribute('data-page') || '0', 10);
-            if (pageNum > 0) {
-              if (entry.isIntersecting) {
-                newVisible.add(pageNum);
-              } else {
-                newVisible.delete(pageNum);
-              }
-            }
-          });
-          return newVisible;
-        });
-      },
-      {
-        root: containerRef.current,
-        rootMargin: '100px 0px', // Preload slightly before visible
-        threshold: 0
+    const handleScroll = () => {
+      const container = containerRef.current;
+      if (!container) return;
+      
+      const scrollTop = container.scrollTop;
+      const viewportHeight = container.clientHeight;
+      
+      // Calculate which pages are visible based on scroll position
+      const firstVisible = Math.max(1, Math.floor(scrollTop / THUMBNAIL_HEIGHT) + 1);
+      const lastVisible = Math.min(totalPages, Math.ceil((scrollTop + viewportHeight) / THUMBNAIL_HEIGHT) + 1);
+      
+      const newVisible = new Set<number>();
+      for (let i = firstVisible; i <= lastVisible; i++) {
+        newVisible.add(i);
       }
-    );
+      
+      setVisiblePages(newVisible);
+    };
 
-    // Observe all thumbnail buttons
-    buttonRefs.current.forEach((button) => {
-      observer.observe(button);
-    });
-
-    return () => observer.disconnect();
+    // Initial calculation
+    handleScroll();
+    
+    containerRef.current.addEventListener('scroll', handleScroll);
+    return () => containerRef.current?.removeEventListener('scroll', handleScroll);
   }, [isOpen, totalPages]);
 
   // Render thumbnails that should be rendered
@@ -114,54 +112,81 @@ export function Sidebar({ totalPages, getPageDocument, getLocalPageNumber, curre
     return () => clearTimeout(timeoutId);
   }, [totalPages, isOpen, pagesToRender, renderThumbnail]);
 
-  // Scroll to current page thumbnail
+  // Scroll to current page thumbnail using scroll position
   useEffect(() => {
-    if (!containerRef.current) return;
+    if (!containerRef.current || !isOpen) return;
 
-    const thumbnail = containerRef.current.querySelector(`[data-page="${currentPage}"]`);
-    if (thumbnail) {
-      thumbnail.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    const targetScrollTop = (currentPage - 1) * THUMBNAIL_HEIGHT - containerRef.current.clientHeight / 2 + THUMBNAIL_HEIGHT / 2;
+    containerRef.current.scrollTo({
+      top: Math.max(0, targetScrollTop),
+      behavior: 'smooth'
+    });
+  }, [currentPage, isOpen]);
+
+  // Calculate which pages should be in DOM for virtualization
+  // This must be before any early returns to follow Rules of Hooks
+  const sidebarPagesInDOM = useMemo(() => {
+    if (totalPages === 0) return [];
+    const pages = new Set<number>();
+    // Pages around current page
+    const start = Math.max(1, currentPage - PRELOAD_RANGE - VIRTUAL_BUFFER);
+    const end = Math.min(totalPages, currentPage + PRELOAD_RANGE + VIRTUAL_BUFFER);
+    for (let i = start; i <= end; i++) {
+      pages.add(i);
     }
-  }, [currentPage]);
+    // Also add visible pages
+    visiblePages.forEach(page => pages.add(page));
+    return Array.from(pages).sort((a, b) => a - b);
+  }, [currentPage, totalPages, visiblePages]);
+
+  // Total height for virtual scrolling
+  const totalSidebarHeight = totalPages * THUMBNAIL_HEIGHT;
 
   if (totalPages === 0 || !isOpen) return null;
 
   return (
-    <div className="w-48 border-r border-border bg-card flex flex-col overflow-hidden">
+    <div className="w-24 border-r border-border bg-card flex flex-col overflow-hidden">
       <div className="px-3 py-2 border-b border-border">
         <h3 className="text-sm font-medium text-muted-foreground">Pages</h3>
       </div>
-      <div ref={containerRef} className="flex-1 overflow-y-auto p-2 space-y-2">
-        {Array.from({ length: totalPages }, (_, i) => i + 1).map((pageNum) => (
-          <button
-            key={pageNum}
-            ref={(el) => {
-              if (el) buttonRefs.current.set(pageNum, el);
-            }}
-            data-page={pageNum}
-            onClick={() => onPageSelect(pageNum)}
-            className={cn(
-              "w-full p-1.5 rounded-md transition-colors flex flex-col items-center gap-1",
-              "hover:bg-accent",
-              currentPage === pageNum && "bg-accent ring-2 ring-primary"
-            )}
-          >
-            <div className="bg-white shadow-sm rounded overflow-hidden">
-              <canvas
-                ref={(el) => {
-                  if (el) thumbnailRefs.current.set(pageNum, el);
-                }}
-                className="block max-w-full"
-              />
-            </div>
-            <span className={cn(
-              "text-xs",
-              currentPage === pageNum ? "text-primary font-medium" : "text-muted-foreground"
-            )}>
-              {pageNum}
-            </span>
-          </button>
-        ))}
+      <div ref={containerRef} className="flex-1 overflow-y-auto p-2">
+        {/* Virtual container */}
+        <div className="relative" style={{ height: totalSidebarHeight }}>
+          {sidebarPagesInDOM.map((pageNum) => (
+            <button
+              key={pageNum}
+              ref={(el) => {
+                if (el) buttonRefs.current.set(pageNum, el);
+              }}
+              data-page={pageNum}
+              onClick={() => onPageSelect(pageNum)}
+              className={cn(
+                "absolute left-0 right-0 p-1.5 rounded-md transition-colors flex flex-col items-center gap-1",
+                "hover:bg-accent",
+                currentPage === pageNum && "bg-accent ring-2 ring-primary"
+              )}
+              style={{
+                top: (pageNum - 1) * THUMBNAIL_HEIGHT,
+                height: THUMBNAIL_HEIGHT - 8, // Account for spacing
+              }}
+            >
+              <div className="bg-white shadow-sm rounded overflow-hidden flex-1 flex items-center justify-center">
+                <canvas
+                  ref={(el) => {
+                    if (el) thumbnailRefs.current.set(pageNum, el);
+                  }}
+                  className="block max-w-full max-h-full"
+                />
+              </div>
+              <span className={cn(
+                "text-xs",
+                currentPage === pageNum ? "text-primary font-medium" : "text-muted-foreground"
+              )}>
+                {pageNum}
+              </span>
+            </button>
+          ))}
+        </div>
       </div>
     </div>
   );

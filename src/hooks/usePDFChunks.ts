@@ -147,11 +147,24 @@ export function usePDFChunks(): UsePDFChunksReturn {
       console.log(`[usePDFChunks] Loading chunk ${chunkIndex}...`);
       
       // Get chunk from backend - Tauri 2.x returns Vec<u8> as ArrayBuffer
+      console.log(`[usePDFChunks] Invoking get_pdf_chunk for chunk ${chunkIndex}...`);
       const chunkBuffer: ArrayBuffer = await invoke('get_pdf_chunk', { chunkIndex });
+      const sizeMB = (chunkBuffer.byteLength / 1024 / 1024).toFixed(2);
+      console.log(`[usePDFChunks] Chunk ${chunkIndex} received from backend: ${chunkBuffer.byteLength} bytes (${sizeMB} MB)`);
+      
+      // Warn if chunk is very large
+      if (chunkBuffer.byteLength > 50 * 1024 * 1024) { // > 50MB
+        console.warn(`[usePDFChunks] Chunk ${chunkIndex} is very large (${sizeMB} MB), PDF.js may take time to parse`);
+      }
+      
       const bytes = new Uint8Array(chunkBuffer);
       
-      // Load with PDF.js
+      // Load with PDF.js - this can be slow for large chunks
+      console.log(`[usePDFChunks] Loading chunk ${chunkIndex} with PDF.js...`);
+      const startTime = performance.now();
       const document = await getDocument({ data: bytes }).promise;
+      const parseTime = ((performance.now() - startTime) / 1000).toFixed(2);
+      console.log(`[usePDFChunks] Chunk ${chunkIndex} PDF.js document created in ${parseTime}s, numPages: ${document.numPages}`);
       
       const { start, end } = getChunkPageRange(chunkIndex);
       const chunk: LoadedChunk = {
@@ -162,10 +175,14 @@ export function usePDFChunks(): UsePDFChunksReturn {
       };
       
       loadedChunks.current.set(chunkIndex, chunk);
-      console.log(`[usePDFChunks] Chunk ${chunkIndex} loaded (pages ${start}-${end})`);
+      console.log(`[usePDFChunks] Chunk ${chunkIndex} loaded and cached (pages ${start}-${end})`);
       
       // Notify that a new chunk is available
-      setChunkLoadVersion(v => v + 1);
+      console.log(`[usePDFChunks] Incrementing chunkLoadVersion for chunk ${chunkIndex}...`);
+      setChunkLoadVersion(v => {
+        console.log(`[usePDFChunks] chunkLoadVersion changing from ${v} to ${v + 1}`);
+        return v + 1;
+      });
       
       return chunk;
     } catch (err) {

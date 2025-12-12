@@ -11,6 +11,9 @@ const VIEWPORT_WINDOW = 16;
 const ESTIMATED_PAGE_HEIGHT = 842; // A4 height in points
 const ESTIMATED_PAGE_WIDTH = 595; // A4 width in points
 
+// Gap between pages in pixels (matches gap-2 = 0.5rem = 8px)
+const PAGE_GAP = 8;
+
 interface PDFViewerProps {
   // Chunk-based document access
   getPageDocument: (page: number) => PDFDocumentProxy | null;
@@ -87,25 +90,38 @@ export function PDFViewer({
   }, [currentPage, totalPages, currentSearchPage]);
 
   const renderTaskRefs = useRef<Map<number, any>>(new Map());
-
-  // ...
+  // Track pages that are currently being rendered to avoid conflicts
+  const renderingInProgress = useRef<Set<number>>(new Set());
 
   // Render a specific page using chunk-based document access
-  const renderPageContent = useCallback(async (pageNum: number) => {
+  const renderPageContent = useCallback(async (pageNum: number): Promise<boolean> => {
     // Get the document for this page's chunk
     const document = getPageDocument(pageNum);
     if (!document) {
-      console.log(`[PDFViewer] No document available for page ${pageNum}`);
-      return;
+      // Document not available yet - will retry when chunkLoadVersion changes
+      return false;
     }
 
     const refs = pageRefs.current.get(pageNum);
-    if (!refs?.canvas || !refs?.textLayer) return;
+    if (!refs?.canvas || !refs?.textLayer) {
+      // DOM not ready yet
+      return false;
+    }
+    
+    // Skip if already rendered or currently rendering
+    if (renderedPages.current.has(pageNum)) {
+      return true;
+    }
+    
+    if (renderingInProgress.current.has(pageNum)) {
+      // Already rendering this page, don't start another render
+      return false;
+    }
 
     // Get the local page number within the chunk
     const localPageNum = getLocalPageNumber(pageNum);
 
-    // Check for existing render task and cancel it
+    // Cancel any existing render task for this page
     if (renderTaskRefs.current.has(pageNum)) {
       try {
         renderTaskRefs.current.get(pageNum).cancel();
@@ -114,6 +130,8 @@ export function PDFViewer({
       }
       renderTaskRefs.current.delete(pageNum);
     }
+
+    renderingInProgress.current.add(pageNum);
 
     try {
       const renderTask = renderPage(document, localPageNum, refs.canvas, scale);
@@ -124,11 +142,15 @@ export function PDFViewer({
 
       await renderTextLayer(document, localPageNum, refs.textLayer, scale);
       renderedPages.current.add(pageNum);
+      return true;
     } catch (error: unknown) {
       const err = error as { name?: string };
       if (err?.name !== 'RenderingCancelledException') {
         console.error(`Error rendering page ${pageNum}:`, error);
       }
+      return false;
+    } finally {
+      renderingInProgress.current.delete(pageNum);
     }
   }, [getPageDocument, getLocalPageNumber, scale]);
 
@@ -140,6 +162,10 @@ export function PDFViewer({
   // Render pages within the preload range when currentPage, scale, or chunks change
   useEffect(() => {
     if (totalPages === 0) return;
+    
+    let isCancelled = false;
+
+    console.log(`[PDFViewer] Render effect running: currentPage=${currentPage}, chunkLoadVersion=${chunkLoadVersion}, pagesToRender.size=${pagesToRender.size}`);
 
     // If scale changed, clear rendered pages to force re-render
     if (lastScale.current !== scale) {
@@ -150,26 +176,54 @@ export function PDFViewer({
     // Collect pages that need rendering
     const pagesToAttempt: number[] = [];
     pagesToRender.forEach((pageNum) => {
-      if (!renderedPages.current.has(pageNum)) {
+      if (!renderedPages.current.has(pageNum) && !renderingInProgress.current.has(pageNum)) {
         pagesToAttempt.push(pageNum);
       }
     });
+
+    if (pagesToAttempt.length > 0) {
+      console.log(`[PDFViewer] Pages to attempt rendering: ${pagesToAttempt.length} pages, first few: ${pagesToAttempt.slice(0, 5).join(', ')}`);
+    }
 
     // Attempt to render pages immediately
     pagesToAttempt.forEach((pageNum) => {
       renderPageContent(pageNum);
     });
 
-    // Retry after a short delay for pages that failed (DOM refs might not be ready yet)
-    let retryTimer: ReturnType<typeof setTimeout> | null = null;
-    if (pagesToAttempt.length > 0) {
-      retryTimer = setTimeout(() => {
-        pagesToAttempt.forEach((pageNum) => {
-          if (!renderedPages.current.has(pageNum)) {
-            renderPageContent(pageNum);
-          }
+    // Set up polling retry for pages waiting for chunks to load
+    // This handles the case where chunkLoadVersion hasn't updated yet
+    let retryCount = 0;
+    const maxRetries = 50; // 50 * 200ms = 10 seconds max wait
+    
+    const pollForChunks = () => {
+      if (isCancelled) return;
+      
+      const stillPending: number[] = [];
+      pagesToAttempt.forEach((pageNum) => {
+        if (!renderedPages.current.has(pageNum) && !renderingInProgress.current.has(pageNum)) {
+          stillPending.push(pageNum);
+        }
+      });
+      
+      if (stillPending.length > 0 && retryCount < maxRetries) {
+        retryCount++;
+        if (retryCount % 5 === 0) { // Log every ~1 second
+          console.log(`[PDFViewer] Still waiting for ${stillPending.length} pages to render (attempt ${retryCount})`);
+        }
+        
+        stillPending.forEach((pageNum) => {
+          renderPageContent(pageNum);
         });
-      }, 50);
+        
+        setTimeout(pollForChunks, 200);
+      } else if (stillPending.length > 0) {
+        console.warn(`[PDFViewer] Gave up waiting for ${stillPending.length} pages after ${maxRetries} attempts`);
+      }
+    };
+    
+    // Start polling after initial attempt
+    if (pagesToAttempt.length > 0) {
+      setTimeout(pollForChunks, 200);
     }
     
     // Clean up pages outside the render window to free memory
@@ -191,7 +245,7 @@ export function PDFViewer({
     });
 
     return () => {
-      if (retryTimer) clearTimeout(retryTimer);
+      isCancelled = true;
     };
   }, [totalPages, currentPage, pagesToRender, scale, renderPageContent, currentSearchPage, chunkLoadVersion]);
 
@@ -235,30 +289,17 @@ export function PDFViewer({
     if (!containerRef.current || !onPageChange || isScrollingToPage.current) return;
 
     const container = containerRef.current;
-
-    // Find which page is most visible
-    let visiblePage = 1;
-    let maxVisibleArea = 0;
-
-    for (let i = 1; i <= totalPages; i++) {
-      const refs = pageRefs.current.get(i);
-      if (!refs?.container) continue;
-
-      const rect = refs.container.getBoundingClientRect();
-      const containerRect = container.getBoundingClientRect();
-
-      const top = Math.max(rect.top, containerRect.top);
-      const bottom = Math.min(rect.bottom, containerRect.bottom);
-      const visibleHeight = Math.max(0, bottom - top);
-
-      if (visibleHeight > maxVisibleArea) {
-        maxVisibleArea = visibleHeight;
-        visiblePage = i;
-      }
-    }
-
-    onPageChange(visiblePage);
-  }, [totalPages, onPageChange]);
+    const scrollTop = container.scrollTop;
+    
+    // Quick approximation: assume all pages have similar height
+    // This is O(1) instead of O(n)
+    const avgPageHeight = (ESTIMATED_PAGE_HEIGHT * scale) + PAGE_GAP;
+    const estimatedPage = Math.max(1, Math.min(totalPages, 
+      Math.floor((scrollTop - 16 + 100) / avgPageHeight) + 1
+    ));
+    
+    onPageChange(estimatedPage);
+  }, [totalPages, onPageChange, scale]);
 
   // Set up scroll listener
   useEffect(() => {
@@ -280,7 +321,7 @@ export function PDFViewer({
     else refs.container = el as HTMLDivElement;
   }, []);
 
-  if (!document) {
+  if (totalPages === 0) {
     return (
       <div className="flex-1 flex items-center justify-center bg-muted/20">
         <div className="text-center text-muted-foreground">
@@ -291,50 +332,61 @@ export function PDFViewer({
     );
   }
 
+  // Calculate page offset on-demand (O(1) since all pages have same estimated size initially)
+  // For pages we've rendered, we use actual dimensions; otherwise use estimates
+  const getPageOffset = useCallback((pageNum: number): number => {
+    let offset = 16; // p-4 padding = 16px
+    // For simplicity, use estimated height for all pages
+    // This is O(1) instead of O(n) precomputation
+    const avgHeight = (ESTIMATED_PAGE_HEIGHT * scale) + PAGE_GAP;
+    offset += (pageNum - 1) * avgHeight;
+    return offset;
+  }, [scale]);
+
+  // Calculate total content height
+  const totalContentHeight = useMemo(() => {
+    const avgHeight = (ESTIMATED_PAGE_HEIGHT * scale) + PAGE_GAP;
+    return 32 + (totalPages * avgHeight) - PAGE_GAP; // padding + pages - last gap
+  }, [totalPages, scale]);
+
+  // Convert pagesInDOM Set to sorted array for rendering
+  const pagesToRenderInDOM = useMemo(() => {
+    return Array.from(pagesInDOM).sort((a, b) => a - b);
+  }, [pagesInDOM]);
+
   return (
     <div
       ref={containerRef}
       className="flex-1 overflow-auto bg-muted/20"
     >
-      <div className="flex flex-col items-center gap-2 p-4">
-        {Array.from({ length: totalPages }, (_, i) => i + 1).map((pageNum) => {
-          const isInDOM = pagesInDOM.has(pageNum);
-          
-          // Get dimensions from cache or use estimates
+      {/* Virtual container with full height */}
+      <div 
+        className="relative"
+        style={{ 
+          height: totalContentHeight,
+          minHeight: totalContentHeight,
+        }}
+      >
+        {/* Only render pages that are in the DOM window */}
+        {pagesToRenderInDOM.map((pageNum) => {
           const dims = pageDimensions.current.get(pageNum);
-          const placeholderWidth = dims ? dims.width * scale : ESTIMATED_PAGE_WIDTH * scale;
-          const placeholderHeight = dims ? dims.height * scale : ESTIMATED_PAGE_HEIGHT * scale;
-
-          // Render placeholder for pages outside the DOM window
-          if (!isInDOM) {
-            return (
-              <div
-                key={pageNum}
-                ref={(el) => setPageRef(pageNum, 'container', el)}
-                className="relative"
-                style={{
-                  width: placeholderWidth,
-                  height: placeholderHeight,
-                  minHeight: placeholderHeight,
-                }}
-              >
-                <div 
-                  className="w-full h-full bg-muted/40 shadow-lg flex items-center justify-center"
-                >
-                  <span className="text-muted-foreground text-sm">Page {pageNum}</span>
-                </div>
-              </div>
-            );
-          }
+          const pageWidth = dims ? dims.width * scale : ESTIMATED_PAGE_WIDTH * scale;
+          const pageHeight = dims ? dims.height * scale : ESTIMATED_PAGE_HEIGHT * scale;
+          const topOffset = getPageOffset(pageNum);
 
           return (
             <div
               key={pageNum}
               ref={(el) => setPageRef(pageNum, 'container', el)}
-              className="relative"
+              className="absolute left-1/2 -translate-x-1/2"
+              style={{
+                top: topOffset,
+                width: pageWidth,
+                height: pageHeight,
+              }}
             >
               <div className={cn(
-                "relative shadow-lg bg-white dark:bg-zinc-100 transition-shadow",
+                "relative shadow-lg bg-white dark:bg-zinc-100 transition-shadow w-full h-full",
                 currentPage === pageNum && "ring-2 ring-primary shadow-xl",
                 currentSearchPage === pageNum && "ring-2 ring-orange-500"
               )}>
