@@ -26,6 +26,7 @@ serde_json = "1"
 # PDF processing
 pdf-extract = "0.7"
 lopdf = "0.34"
+mupdf = { version = "0.5.0" }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -44,6 +45,12 @@ parking_lot = "0.12"
 base64 = "0.22"
 tauri-plugin-dialog = "2.4.2"
 tauri-plugin-fs = "2"
+
+# Image encoding for MuPDF rendered pages
+image = "0.25"
+
+[features]
+default = []
 
 [profile.release]
 # Enable LTO for better cross-crate optimization

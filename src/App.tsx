@@ -1,27 +1,31 @@
-import { useState, useEffect, useCallback } from 'react';
-import './App.css';
-import { PDFViewer } from './components/PDFViewer';
-import { Toolbar } from './components/Toolbar';
-import { Sidebar } from './components/Sidebar';
-import { SearchBox, SearchBoxHandle } from './components/SearchBox';
-import { usePDFChunks } from './hooks/usePDFChunks';
-import { usePageNavigation } from './hooks/usePageNavigation';
-import { useRef } from 'react';
+import { useState, useEffect, useCallback } from "react";
+import "./App.css";
+import { PDFViewer } from "./components/PDFViewer";
+import { Toolbar } from "./components/Toolbar";
+import { Sidebar } from "./components/Sidebar";
+import { SearchBox, SearchBoxHandle } from "./components/SearchBox";
+import { useMuPDFImages } from "./hooks/useMuPDFImages";
+import { usePageNavigation } from "./hooks/usePageNavigation";
+import { useRef } from "react";
 
 function App() {
   const [file, setFile] = useState<File | null>(null);
   const [filePath, setFilePath] = useState<string | undefined>(undefined);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
-  const [currentSearchPage, setCurrentSearchPage] = useState<number | null>(null);
-  const [scrollBehavior, setScrollBehavior] = useState<'smooth' | 'instant'>('smooth');
+  const [currentSearchPage, setCurrentSearchPage] = useState<number | null>(
+    null,
+  );
+  const [scrollBehavior, setScrollBehavior] = useState<"smooth" | "instant">(
+    "smooth",
+  );
   const searchBoxRef = useRef<SearchBoxHandle>(null);
   const [isDarkMode, setIsDarkMode] = useState(() => {
     // Check for saved preference or system preference
-    if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('theme');
-      if (saved) return saved === 'dark';
-      return window.matchMedia('(prefers-color-scheme: dark)').matches;
+    if (typeof window !== "undefined") {
+      const saved = localStorage.getItem("theme");
+      if (saved) return saved === "dark";
+      return window.matchMedia("(prefers-color-scheme: dark)").matches;
     }
     return false;
   });
@@ -31,59 +35,56 @@ function App() {
     error,
     chunkInfo,
     totalPages,
-    chunkLoadVersion,
+    imageLoadVersion,
     initializePDF,
-    getPageDocument,
-    getLocalPageNumber,
+    getPageImage,
     updateCurrentPage,
-  } = usePDFChunks();
+  } = useMuPDFImages();
 
-  const {
-    currentPage,
-    scale,
-    goToPage,
-    setScale,
-  } = usePageNavigation(totalPages);
+  const { currentPage, scale, goToPage, setScale } =
+    usePageNavigation(totalPages);
 
   // Apply dark mode class to document
   useEffect(() => {
     if (isDarkMode) {
-      window.document.documentElement.classList.add('dark');
+      window.document.documentElement.classList.add("dark");
     } else {
-      window.document.documentElement.classList.remove('dark');
+      window.document.documentElement.classList.remove("dark");
     }
-    localStorage.setItem('theme', isDarkMode ? 'dark' : 'light');
+    localStorage.setItem("theme", isDarkMode ? "dark" : "light");
   }, [isDarkMode]);
 
-  // Load PDF when file changes - initialize chunked loading
+  // Load PDF when file changes
   useEffect(() => {
     if (file) {
       initializePDF(file, filePath);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [file, filePath]); // Only re-run when file changes, not when initializePDF changes
+  }, [file]);
 
-  // Update current page for chunk management (preloading/unloading)
+  // Update current page for preloading
   useEffect(() => {
     if (chunkInfo && currentPage > 0) {
-      updateCurrentPage(currentPage);
+      updateCurrentPage(currentPage, scale);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentPage, chunkInfo?.totalPages]); // Only care about totalPages changes, not full chunkInfo object
+  }, [currentPage, scale, chunkInfo?.totalPages]);
 
   // Handle keyboard navigation
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       // Open file dialog with Ctrl+O
-      if ((e.ctrlKey || e.metaKey) && e.key === 'o') {
+      if ((e.ctrlKey || e.metaKey) && e.key === "o") {
         e.preventDefault();
-        const input = window.document.querySelector('input[type="file"]') as HTMLInputElement;
+        const input = window.document.querySelector(
+          'input[type="file"]',
+        ) as HTMLInputElement;
         input?.click();
         return;
       }
 
       // Open search with Ctrl+F
-      if ((e.ctrlKey || e.metaKey) && e.key === 'f') {
+      if ((e.ctrlKey || e.metaKey) && e.key === "f") {
         e.preventDefault();
         if (!isSearchOpen) {
           setIsSearchOpen(true);
@@ -95,7 +96,7 @@ function App() {
       }
 
       // Close search with Escape when search is open
-      if (e.key === 'Escape' && isSearchOpen) {
+      if (e.key === "Escape" && isSearchOpen) {
         setIsSearchOpen(false);
         setCurrentSearchPage(null);
         return;
@@ -107,35 +108,35 @@ function App() {
       if (!chunkInfo) return;
 
       switch (e.key) {
-        case 'ArrowLeft':
-        case 'ArrowUp':
-        case 'PageUp':
+        case "ArrowLeft":
+        case "ArrowUp":
+        case "PageUp":
           e.preventDefault();
           goToPage(currentPage - 1);
           break;
-        case 'ArrowRight':
-        case 'ArrowDown':
-        case 'PageDown':
-        case ' ':
+        case "ArrowRight":
+        case "ArrowDown":
+        case "PageDown":
+        case " ":
           e.preventDefault();
           goToPage(currentPage + 1);
           break;
-        case 'Home':
+        case "Home":
           e.preventDefault();
           goToPage(1);
           break;
-        case 'End':
+        case "End":
           e.preventDefault();
           goToPage(totalPages);
           break;
-        case '+':
-        case '=':
+        case "+":
+        case "=":
           if (e.ctrlKey || e.metaKey) {
             e.preventDefault();
             setScale(scale + 0.25);
           }
           break;
-        case '-':
+        case "-":
           if (e.ctrlKey || e.metaKey) {
             e.preventDefault();
             setScale(scale - 0.25);
@@ -144,9 +145,17 @@ function App() {
       }
     };
 
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [chunkInfo, currentPage, totalPages, scale, goToPage, setScale, isSearchOpen]);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [
+    chunkInfo,
+    currentPage,
+    totalPages,
+    scale,
+    goToPage,
+    setScale,
+    isSearchOpen,
+  ]);
 
   const handleToggleSidebar = () => setIsSidebarOpen(!isSidebarOpen);
   const handleToggleDarkMode = () => setIsDarkMode(!isDarkMode);
@@ -158,31 +167,40 @@ function App() {
   };
 
   // Handle navigation to search match - use instant scroll for programmatic navigation
-  const handleNavigateToPage = useCallback((page: number) => {
-    console.log('[App] handleNavigateToPage called');
-    console.log('[App] Target page:', page);
-    console.log('[App] Current page before navigation:', currentPage);
-    setScrollBehavior('instant');
-    setCurrentSearchPage(page);
-    goToPage(page);
-    console.log('[App] goToPage called with page:', page);
-    // Reset to smooth after navigation
-    setTimeout(() => setScrollBehavior('smooth'), 100);
-  }, [goToPage, currentPage]);
+  const handleNavigateToPage = useCallback(
+    (page: number) => {
+      console.log("[App] handleNavigateToPage called");
+      console.log("[App] Target page:", page);
+      console.log("[App] Current page before navigation:", currentPage);
+      setScrollBehavior("instant");
+      setCurrentSearchPage(page);
+      goToPage(page);
+      console.log("[App] goToPage called with page:", page);
+      // Reset to smooth after navigation
+      setTimeout(() => setScrollBehavior("smooth"), 100);
+    },
+    [goToPage, currentPage],
+  );
 
   // Handle page change from toolbar (page input, arrows, etc.) - instant scroll
-  const handleToolbarPageChange = useCallback((page: number) => {
-    setScrollBehavior('instant');
-    goToPage(page);
-    setTimeout(() => setScrollBehavior('smooth'), 100);
-  }, [goToPage]);
+  const handleToolbarPageChange = useCallback(
+    (page: number) => {
+      setScrollBehavior("instant");
+      goToPage(page);
+      setTimeout(() => setScrollBehavior("smooth"), 100);
+    },
+    [goToPage],
+  );
 
   // Handle page select from sidebar - instant scroll
-  const handleSidebarPageSelect = useCallback((page: number) => {
-    setScrollBehavior('instant');
-    goToPage(page);
-    setTimeout(() => setScrollBehavior('smooth'), 100);
-  }, [goToPage]);
+  const handleSidebarPageSelect = useCallback(
+    (page: number) => {
+      setScrollBehavior("instant");
+      goToPage(page);
+      setTimeout(() => setScrollBehavior("smooth"), 100);
+    },
+    [goToPage],
+  );
 
   // Clear search highlights when search closes
   const handleCloseSearch = useCallback(() => {
@@ -227,12 +245,12 @@ function App() {
       <div className="flex-1 flex overflow-hidden">
         {/* Sidebar with thumbnails */}
         <Sidebar
-          getPageDocument={getPageDocument}
-          getLocalPageNumber={getLocalPageNumber}
+          getPageImage={getPageImage}
           totalPages={totalPages}
           currentPage={currentPage}
           onPageSelect={handleSidebarPageSelect}
           isOpen={isSidebarOpen}
+          scale={0.2}
         />
 
         {/* Loading State */}
@@ -258,15 +276,14 @@ function App() {
         {/* PDF Viewer */}
         {!isLoading && !error && (
           <PDFViewer
-            getPageDocument={getPageDocument}
-            getLocalPageNumber={getLocalPageNumber}
+            getPageImage={getPageImage}
             totalPages={totalPages}
             currentPage={currentPage}
             scale={scale}
             onPageChange={goToPage}
             scrollBehavior={scrollBehavior}
             currentSearchPage={currentSearchPage}
-            chunkLoadVersion={chunkLoadVersion}
+            imageLoadVersion={imageLoadVersion}
           />
         )}
       </div>
@@ -274,7 +291,9 @@ function App() {
       {/* Status Bar */}
       {chunkInfo && totalPages > 0 && (
         <div className="bg-muted/50 border-t border-border px-3 py-1 flex items-center justify-between text-xs text-muted-foreground">
-          <span>Page {currentPage} of {totalPages}</span>
+          <span>
+            Page {currentPage} of {totalPages}
+          </span>
           <span>Zoom: {Math.round(scale * 100)}%</span>
         </div>
       )}

@@ -1,7 +1,25 @@
-# Tauri + React + Typescript
+# Origami
 
-This template should help get you started developing with Tauri, React and Typescript in Vite.
+A WebView2-based PDF viewer.
 
-## Recommended IDE Setup
+## Building
 
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+### Prerequisites
+
+To build this project, you must have the following installed:
+- Rust
+- Tauri
+- Bun
+- VS Build Tools 2019 (only the 2019 version is supported)
+- MSYS2 and the following packages: mingw-w64-ucrt-x86_64-clang, mingw-w64-ucrt-x86_64-llvm
+
+Then run the following command to install frontend dependencies:
+
+```bash
+bun install
+```
+
+Then run the following command to build a release version:
+```bash
+bun tauri build
+```

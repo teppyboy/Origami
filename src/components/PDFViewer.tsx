@@ -1,13 +1,10 @@
-import { useEffect, useRef, useCallback, useMemo } from 'react';
-import type { PDFiumDocument } from '@/lib/pdfium';
-import { renderPage, renderTextLayer } from '../utils/pdfHelpers';
-import { cn } from '@/lib/utils';
+import { useEffect, useRef, useCallback, useMemo } from "react";
+import { cn } from "@/lib/utils";
 
 // Number of pages to load in the viewport window (total pages = VIEWPORT_WINDOW * 2 + 1)
-// With 16, we load up to 33 pages total (16 before + current + 16 after)
 const VIEWPORT_WINDOW = 16;
 
-// Estimated page dimensions for virtualization placeholders (will be updated per page after first render)
+// Estimated page dimensions for virtualization placeholders
 const ESTIMATED_PAGE_HEIGHT = 842; // A4 height in points
 const ESTIMATED_PAGE_WIDTH = 595; // A4 width in points
 
@@ -15,51 +12,52 @@ const ESTIMATED_PAGE_WIDTH = 595; // A4 width in points
 const PAGE_GAP = 8;
 
 interface PDFViewerProps {
-  // Chunk-based document access
-  getPageDocument: (page: number) => PDFiumDocument | null;
-  getLocalPageNumber: (globalPage: number) => number;
+  // Image access
+  getPageImage: (page: number, scale: number) => string | null;
   totalPages: number;
   // Navigation
   currentPage: number;
   scale: number;
   onPageChange?: (page: number) => void;
   // Scroll behavior - 'smooth' (default) or 'instant'
-  scrollBehavior?: 'smooth' | 'instant';
+  scrollBehavior?: "smooth" | "instant";
   // Search - just highlight which page we're on
   currentSearchPage?: number | null;
-  // Version counter that increments when new chunks are loaded
-  chunkLoadVersion?: number;
+  // Version counter that increments when new images are loaded
+  imageLoadVersion?: number;
 }
 
 interface PageRefs {
-  canvas: HTMLCanvasElement | null;
-  textLayer: HTMLDivElement | null;
+  img: HTMLImageElement | null;
   container: HTMLDivElement | null;
 }
 
 export function PDFViewer({
-  getPageDocument,
-  getLocalPageNumber,
+  getPageImage,
   totalPages,
   currentPage,
   scale,
   onPageChange,
-  scrollBehavior = 'smooth',
+  scrollBehavior = "smooth",
   currentSearchPage,
-  chunkLoadVersion,
+  imageLoadVersion,
 }: PDFViewerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const pageRefs = useRef<Map<number, PageRefs>>(new Map());
   const isScrollingToPage = useRef(false);
-  const renderedPages = useRef<Set<number>>(new Set());
+  const loadedPages = useRef<Set<number>>(new Set());
   const lastScale = useRef<number>(scale);
-  
+
   // Store actual page dimensions after first render for accurate placeholders
-  const pageDimensions = useRef<Map<number, { width: number; height: number }>>(new Map());
+  const pageDimensions = useRef<Map<number, { width: number; height: number }>>(
+    new Map(),
+  );
 
   // Calculate which pages should be rendered based on current page and search target
-  // This creates a sliding window of ~33 pages (16 before + current + 16 after)
   const pagesToRender = useMemo(() => {
+    // Don't render any pages if no PDF is loaded
+    if (totalPages === 0) return new Set<number>();
+
     const start = Math.max(1, currentPage - VIEWPORT_WINDOW);
     const end = Math.min(totalPages, currentPage + VIEWPORT_WINDOW);
     const pages = new Set<number>();
@@ -67,15 +65,22 @@ export function PDFViewer({
       pages.add(i);
     }
     // Also include search target page if there are search matches
-    if (currentSearchPage && currentSearchPage >= 1 && currentSearchPage <= totalPages) {
+    if (
+      currentSearchPage &&
+      currentSearchPage >= 1 &&
+      currentSearchPage <= totalPages
+    ) {
       pages.add(currentSearchPage);
     }
     return pages;
   }, [currentPage, totalPages, currentSearchPage]);
-  
+
   // Pages that should have DOM elements (slightly larger window for smoother scrolling)
   const pagesInDOM = useMemo(() => {
-    const buffer = 5; // Extra buffer pages for smoother scroll
+    // Don't render any pages if no PDF is loaded
+    if (totalPages === 0) return new Set<number>();
+
+    const buffer = 5;
     const start = Math.max(1, currentPage - VIEWPORT_WINDOW - buffer);
     const end = Math.min(totalPages, currentPage + VIEWPORT_WINDOW + buffer);
     const pages = new Set<number>();
@@ -83,340 +88,338 @@ export function PDFViewer({
       pages.add(i);
     }
     // Always include search target
-    if (currentSearchPage && currentSearchPage >= 1 && currentSearchPage <= totalPages) {
+    if (
+      currentSearchPage &&
+      currentSearchPage >= 1 &&
+      currentSearchPage <= totalPages
+    ) {
       pages.add(currentSearchPage);
     }
     return pages;
   }, [currentPage, totalPages, currentSearchPage]);
 
-  const renderTaskRefs = useRef<Map<number, any>>(new Map());
-  // Track pages that are currently being rendered to avoid conflicts
-  const renderingInProgress = useRef<Set<number>>(new Set());
+  // Load page image
+  const loadPageImage = useCallback(
+    (pageNum: number): boolean => {
+      const imageData = getPageImage(pageNum, scale);
+      if (!imageData) {
+        return false;
+      }
 
-  // Render a specific page using chunk-based document access
-  const renderPageContent = useCallback(async (pageNum: number): Promise<boolean> => {
-    // Get the document for this page's chunk
-    const document = getPageDocument(pageNum);
-    if (!document) {
-      // Document not available yet - will retry when chunkLoadVersion changes
-      return false;
-    }
+      const refs = pageRefs.current.get(pageNum);
+      if (!refs?.img) {
+        return false;
+      }
 
-    const refs = pageRefs.current.get(pageNum);
-    if (!refs?.canvas || !refs?.textLayer) {
-      // DOM not ready yet
-      return false;
-    }
-    
-    // Skip if already rendered or currently rendering
-    if (renderedPages.current.has(pageNum)) {
-      return true;
-    }
-    
-    if (renderingInProgress.current.has(pageNum)) {
-      // Already rendering this page, don't start another render
-      return false;
-    }
+      // Skip if already loaded at this scale
+      if (loadedPages.current.has(pageNum)) {
+        return true;
+      }
 
-    // Get the local page number within the chunk
-    const localPageNum = getLocalPageNumber(pageNum);
-
-    // Cancel any existing render task for this page
-    if (renderTaskRefs.current.has(pageNum)) {
       try {
-        renderTaskRefs.current.get(pageNum).cancel();
-      } catch {
-        // Ignore cancel errors
+        // Set image source (base64-encoded PNG)
+        refs.img.src = `data:image/png;base64,${imageData}`;
+        loadedPages.current.add(pageNum);
+        return true;
+      } catch (error) {
+        console.error(`Error loading page ${pageNum}:`, error);
+        return false;
       }
-      renderTaskRefs.current.delete(pageNum);
-    }
+    },
+    [getPageImage, scale],
+  );
 
-    renderingInProgress.current.add(pageNum);
-
-    try {
-      const renderTask = renderPage(document, localPageNum, refs.canvas, scale);
-      renderTaskRefs.current.set(pageNum, renderTask);
-
-      await renderTask.promise;
-      renderTaskRefs.current.delete(pageNum);
-
-      await renderTextLayer(document, localPageNum, refs.textLayer, scale);
-      renderedPages.current.add(pageNum);
-      return true;
-    } catch (error: unknown) {
-      const err = error as { name?: string };
-      if (err?.name !== 'RenderingCancelledException') {
-        console.error(`Error rendering page ${pageNum}:`, error);
-      }
-      return false;
-    } finally {
-      renderingInProgress.current.delete(pageNum);
-    }
-  }, [getPageDocument, getLocalPageNumber, scale]);
-
-  // Reset rendered pages when totalPages changes (new document)
+  // Reset loaded pages when totalPages changes (new document)
   useEffect(() => {
-    renderedPages.current.clear();
+    loadedPages.current.clear();
+    pageDimensions.current.clear();
   }, [totalPages]);
 
-  // Render pages within the preload range when currentPage, scale, or chunks change
+  // Render effect - load images for visible pages
   useEffect(() => {
     if (totalPages === 0) return;
-    
-    let isCancelled = false;
 
-    console.log(`[PDFViewer] Render effect running: currentPage=${currentPage}, chunkLoadVersion=${chunkLoadVersion}, pagesToRender.size=${pagesToRender.size}`);
+    console.log(
+      `[PDFViewer] Render effect running: currentPage=${currentPage}, imageLoadVersion=${imageLoadVersion}, pagesToRender.size=${pagesToRender.size}`,
+    );
 
-    // If scale changed, clear rendered pages to force re-render
+    // If scale changed, clear loaded pages to force re-render
     if (lastScale.current !== scale) {
-      renderedPages.current.clear();
+      loadedPages.current.clear();
       lastScale.current = scale;
+      console.log("[PDFViewer] Scale changed, clearing loaded pages");
     }
 
-    // Collect pages that need rendering
-    const pagesToAttempt: number[] = [];
-    pagesToRender.forEach((pageNum) => {
-      if (!renderedPages.current.has(pageNum) && !renderingInProgress.current.has(pageNum)) {
-        pagesToAttempt.push(pageNum);
-      }
-    });
+    // Load images for all pages in render window
+    const pagesToAttempt = Array.from(pagesToRender).filter(
+      (page) => !loadedPages.current.has(page),
+    );
 
     if (pagesToAttempt.length > 0) {
-      console.log(`[PDFViewer] Pages to attempt rendering: ${pagesToAttempt.length} pages, first few: ${pagesToAttempt.slice(0, 5).join(', ')}`);
+      console.log(
+        `[PDFViewer] Pages to attempt loading: ${pagesToAttempt.length} pages, first few: ${pagesToAttempt.slice(0, 5).join(", ")}`,
+      );
     }
 
-    // Attempt to render pages immediately
-    pagesToAttempt.forEach((pageNum) => {
-      renderPageContent(pageNum);
-    });
-
-    // Set up polling retry for pages waiting for chunks to load
-    // This handles the case where chunkLoadVersion hasn't updated yet
-    // Use longer timeout since chunk loading can take several minutes for large chunks
-    let retryCount = 0;
-    const maxRetries = 300; // 300 * 1000ms = 5 minutes max wait (matches chunk load timeout)
-    
-    const pollForChunks = () => {
-      if (isCancelled) return;
-      
-      const stillPending: number[] = [];
-      pagesToAttempt.forEach((pageNum) => {
-        if (!renderedPages.current.has(pageNum) && !renderingInProgress.current.has(pageNum)) {
-          stillPending.push(pageNum);
-        }
-      });
-      
-      if (stillPending.length > 0 && retryCount < maxRetries) {
-        retryCount++;
-        if (retryCount % 10 === 0) { // Log every ~10 seconds
-          console.log(`[PDFViewer] Still waiting for ${stillPending.length} pages to render (attempt ${retryCount}/${maxRetries}, ${(maxRetries - retryCount)}s remaining)`);
-        }
-        
-        // Try to render each pending page - this will trigger chunk loading if needed
-        stillPending.forEach((pageNum) => {
-          renderPageContent(pageNum);
-        });
-        
-        setTimeout(pollForChunks, 1000);
-      } else if (stillPending.length > 0) {
-        console.warn(`[PDFViewer] Gave up waiting for ${stillPending.length} pages after ${maxRetries} seconds`);
-      }
-    };
-    
-    // Start polling after initial attempt
-    if (pagesToAttempt.length > 0) {
-      setTimeout(pollForChunks, 200);
+    // Try to load all pages
+    for (const pageNum of pagesToAttempt) {
+      loadPageImage(pageNum);
     }
-    
-    // Clean up pages outside the render window to free memory
-    // But keep a larger window to avoid re-rendering during fast scrolling
-    const cleanupWindow = VIEWPORT_WINDOW + 10;
-    renderedPages.current.forEach((pageNum) => {
-      if (Math.abs(pageNum - currentPage) > cleanupWindow && pageNum !== currentSearchPage) {
-        // Clear the canvas to free memory
-        const refs = pageRefs.current.get(pageNum);
-        if (refs?.canvas) {
-          const ctx = refs.canvas.getContext('2d');
-          ctx?.clearRect(0, 0, refs.canvas.width, refs.canvas.height);
-        }
-        if (refs?.textLayer) {
-          refs.textLayer.innerHTML = '';
-        }
-        renderedPages.current.delete(pageNum);
-      }
-    });
+  }, [
+    currentPage,
+    pagesToRender,
+    scale,
+    totalPages,
+    imageLoadVersion,
+    loadPageImage,
+  ]);
 
-    return () => {
-      isCancelled = true;
-    };
-  }, [totalPages, currentPage, pagesToRender, scale, renderPageContent, currentSearchPage, chunkLoadVersion]);
-
-  // Scroll to page when currentPage changes externally
+  // Scroll to current page
   useEffect(() => {
-    console.log('[PDFViewer] Scroll effect triggered, currentPage:', currentPage, 'behavior:', scrollBehavior);
+    console.log(
+      "[PDFViewer] Scroll effect triggered, currentPage:",
+      currentPage,
+      "behavior:",
+      scrollBehavior,
+    );
 
     if (!containerRef.current || totalPages === 0) {
-      console.log('[PDFViewer] No container or document, skipping scroll');
+      console.log("[PDFViewer] No container or document, skipping scroll");
       return;
     }
 
     const refs = pageRefs.current.get(currentPage);
-    console.log(`[PDFViewer] Page ${currentPage} container ref:`, refs?.container ? 'found' : 'not found');
+    console.log(
+      `[PDFViewer] Page ${currentPage} container ref:`,
+      refs?.container ? "found" : "not found",
+    );
 
     if (!refs?.container) {
-      console.log('[PDFViewer] Container ref not found, will retry after rendering');
+      console.log(
+        "[PDFViewer] Container ref not found, will retry after rendering",
+      );
       // If page isn't rendered yet, wait a bit and try again
       const retryTimeout = setTimeout(() => {
         const retryRefs = pageRefs.current.get(currentPage);
         if (retryRefs?.container) {
-          console.log('[PDFViewer] Retry: scrolling to page', currentPage);
-          retryRefs.container.scrollIntoView({ behavior: scrollBehavior, block: 'start' });
+          console.log("[PDFViewer] Retry: scrolling to page", currentPage);
+          retryRefs.container.scrollIntoView({
+            behavior: scrollBehavior,
+            block: "start",
+          });
         }
-      }, 200);
+      }, 100);
       return () => clearTimeout(retryTimeout);
     }
 
-    console.log('[PDFViewer] Scrolling to page', currentPage);
+    console.log("[PDFViewer] Scrolling to page", currentPage);
     isScrollingToPage.current = true;
-    refs.container.scrollIntoView({ behavior: scrollBehavior, block: 'start' });
+    refs.container.scrollIntoView({ behavior: scrollBehavior, block: "start" });
 
-    // Reset flag after animation (use shorter time for instant scroll)
-    setTimeout(() => {
+    // Reset flag after scroll completes
+    const timeout = setTimeout(() => {
       isScrollingToPage.current = false;
-    }, scrollBehavior === 'instant' ? 100 : 500);
+    }, 1000);
+
+    return () => clearTimeout(timeout);
   }, [currentPage, totalPages, scrollBehavior]);
 
-  // Handle scroll to determine current page
-  const handleScroll = useCallback(() => {
-    if (!containerRef.current || !onPageChange || isScrollingToPage.current) return;
-
-    const container = containerRef.current;
-    const scrollTop = container.scrollTop;
-    
-    // Quick approximation: assume all pages have similar height
-    // This is O(1) instead of O(n)
-    const avgPageHeight = (ESTIMATED_PAGE_HEIGHT * scale) + PAGE_GAP;
-    const estimatedPage = Math.max(1, Math.min(totalPages, 
-      Math.floor((scrollTop - 16 + 100) / avgPageHeight) + 1
-    ));
-    
-    onPageChange(estimatedPage);
-  }, [totalPages, onPageChange, scale]);
-
-  // Set up scroll listener
+  // Handle scroll events to update current page
   useEffect(() => {
     const container = containerRef.current;
-    if (!container) return;
+    if (!container || !onPageChange) return;
 
-    container.addEventListener('scroll', handleScroll);
-    return () => container.removeEventListener('scroll', handleScroll);
-  }, [handleScroll]);
+    let scrollTimeout: number | undefined;
 
-  // Register page refs
-  const setPageRef = useCallback((pageNum: number, type: 'canvas' | 'textLayer' | 'container', el: HTMLCanvasElement | HTMLDivElement | null) => {
-    if (!pageRefs.current.has(pageNum)) {
-      pageRefs.current.set(pageNum, { canvas: null, textLayer: null, container: null });
+    const handleScroll = () => {
+      // Debounce scroll events
+      if (scrollTimeout) {
+        clearTimeout(scrollTimeout);
+      }
+
+      scrollTimeout = window.setTimeout(() => {
+        if (isScrollingToPage.current) {
+          return;
+        }
+
+        // Find which page is currently most visible
+        const containerRect = container.getBoundingClientRect();
+        const containerTop = containerRect.top;
+        const containerHeight = containerRect.height;
+        const viewportCenter = containerTop + containerHeight / 2;
+
+        let closestPage = currentPage;
+        let closestDistance = Infinity;
+
+        // Check each rendered page
+        for (const pageNum of Array.from(pagesInDOM)) {
+          const refs = pageRefs.current.get(pageNum);
+          if (!refs?.container) continue;
+
+          const pageRect = refs.container.getBoundingClientRect();
+          const pageCenter = pageRect.top + pageRect.height / 2;
+          const distance = Math.abs(pageCenter - viewportCenter);
+
+          if (distance < closestDistance) {
+            closestDistance = distance;
+            closestPage = pageNum;
+          }
+        }
+
+        if (closestPage !== currentPage) {
+          onPageChange(closestPage);
+        }
+      }, 150);
+    };
+
+    container.addEventListener("scroll", handleScroll);
+    return () => {
+      container.removeEventListener("scroll", handleScroll);
+      if (scrollTimeout) {
+        clearTimeout(scrollTimeout);
+      }
+    };
+  }, [currentPage, onPageChange, pagesInDOM]);
+
+  // Calculate estimated page dimensions
+  const getEstimatedDimensions = (pageNum: number) => {
+    // Check if we have actual dimensions from a previous render
+    const actual = pageDimensions.current.get(pageNum);
+    if (actual) {
+      return {
+        width: actual.width * scale,
+        height: actual.height * scale,
+      };
     }
-    const refs = pageRefs.current.get(pageNum)!;
-    if (type === 'canvas') refs.canvas = el as HTMLCanvasElement;
-    else if (type === 'textLayer') refs.textLayer = el as HTMLDivElement;
-    else refs.container = el as HTMLDivElement;
-  }, []);
 
+    // Use estimated dimensions
+    return {
+      width: ESTIMATED_PAGE_WIDTH * scale,
+      height: ESTIMATED_PAGE_HEIGHT * scale,
+    };
+  };
+
+  // Calculate total height and offsets for virtualization
+  const pageOffsets = useMemo(() => {
+    const offsets: number[] = [];
+    let currentOffset = 0;
+
+    for (let i = 1; i <= totalPages; i++) {
+      offsets[i] = currentOffset;
+      const dims = getEstimatedDimensions(i);
+      currentOffset += dims.height + PAGE_GAP;
+    }
+
+    return offsets;
+  }, [totalPages, scale, pageDimensions.current.size]);
+
+  const totalHeight =
+    pageOffsets[totalPages] + getEstimatedDimensions(totalPages).height;
+
+  // Don't render viewer if no PDF is loaded
   if (totalPages === 0) {
     return (
-      <div className="flex-1 flex items-center justify-center bg-muted/20">
+      <div className="flex-1 overflow-auto bg-muted/30 flex items-center justify-center">
         <div className="text-center text-muted-foreground">
-          <p className="text-lg font-medium">No PDF loaded</p>
-          <p className="text-sm mt-1">Click the open button to select a file</p>
+          <p className="text-lg">No PDF loaded</p>
+          <p className="text-sm mt-2">Open a PDF file to get started</p>
         </div>
       </div>
     );
   }
 
-  // Calculate page offset on-demand (O(1) since all pages have same estimated size initially)
-  // For pages we've rendered, we use actual dimensions; otherwise use estimates
-  const getPageOffset = useCallback((pageNum: number): number => {
-    let offset = 16; // p-4 padding = 16px
-    // For simplicity, use estimated height for all pages
-    // This is O(1) instead of O(n) precomputation
-    const avgHeight = (ESTIMATED_PAGE_HEIGHT * scale) + PAGE_GAP;
-    offset += (pageNum - 1) * avgHeight;
-    return offset;
-  }, [scale]);
-
-  // Calculate total content height
-  const totalContentHeight = useMemo(() => {
-    const avgHeight = (ESTIMATED_PAGE_HEIGHT * scale) + PAGE_GAP;
-    return 32 + (totalPages * avgHeight) - PAGE_GAP; // padding + pages - last gap
-  }, [totalPages, scale]);
-
-  // Convert pagesInDOM Set to sorted array for rendering
-  const pagesToRenderInDOM = useMemo(() => {
-    return Array.from(pagesInDOM).sort((a, b) => a - b);
-  }, [pagesInDOM]);
-
   return (
     <div
       ref={containerRef}
-      className="flex-1 overflow-auto bg-muted/20"
+      className="flex-1 overflow-auto bg-muted/30"
+      style={{ position: "relative" }}
     >
-      {/* Virtual container with full height */}
-      <div 
-        className="relative"
-        style={{ 
-          height: totalContentHeight,
-          minHeight: totalContentHeight,
+      <div
+        className="relative mx-auto"
+        style={{
+          height: `${totalHeight}px`,
+          width: "fit-content",
+          minWidth: "100%",
         }}
       >
-        {/* Only render pages that are in the DOM window */}
-        {pagesToRenderInDOM.map((pageNum) => {
-          const dims = pageDimensions.current.get(pageNum);
-          const pageWidth = dims ? dims.width * scale : ESTIMATED_PAGE_WIDTH * scale;
-          const pageHeight = dims ? dims.height * scale : ESTIMATED_PAGE_HEIGHT * scale;
-          const topOffset = getPageOffset(pageNum);
+        {Array.from({ length: totalPages }, (_, i) => i + 1).map((pageNum) => {
+          const shouldRenderInDOM = pagesInDOM.has(pageNum);
+          const dims = getEstimatedDimensions(pageNum);
+          const offset = pageOffsets[pageNum];
+
+          if (!shouldRenderInDOM) {
+            // Just placeholder for spacing
+            return null;
+          }
+
+          const isCurrentPage = pageNum === currentPage;
+          const isSearchPage = pageNum === currentSearchPage;
 
           return (
             <div
               key={pageNum}
-              ref={(el) => setPageRef(pageNum, 'container', el)}
-              className="absolute left-1/2 -translate-x-1/2"
+              ref={(el) => {
+                const current = pageRefs.current.get(pageNum) || {
+                  img: null,
+                  container: null,
+                };
+                current.container = el;
+                pageRefs.current.set(pageNum, current);
+              }}
+              className={cn(
+                "mx-auto mb-2 shadow-lg border relative bg-white",
+                isCurrentPage && "ring-2 ring-primary",
+                isSearchPage && "ring-2 ring-yellow-400",
+              )}
               style={{
-                top: topOffset,
-                width: pageWidth,
-                height: pageHeight,
+                position: "absolute",
+                top: `${offset}px`,
+                left: "50%",
+                transform: "translateX(-50%)",
+                width: `${dims.width}px`,
+                height: `${dims.height}px`,
               }}
             >
-              <div className={cn(
-                "relative shadow-lg bg-white dark:bg-zinc-100 transition-shadow w-full h-full",
-                currentPage === pageNum && "ring-2 ring-primary shadow-xl",
-                currentSearchPage === pageNum && "ring-2 ring-orange-500"
-              )}>
-                <canvas
-                  ref={(el) => {
-                    setPageRef(pageNum, 'canvas', el);
-                    // Store dimensions after canvas is sized
-                    if (el && el.width > 0 && el.height > 0) {
-                      pageDimensions.current.set(pageNum, { 
-                        width: el.width / scale, 
-                        height: el.height / scale 
-                      });
-                    }
-                  }}
-                  className="block"
-                />
-                <div
-                  ref={(el) => setPageRef(pageNum, 'textLayer', el)}
-                  className="absolute top-0 left-0 text-layer"
-                  style={{
-                    overflow: 'hidden',
-                    opacity: 0.2,
-                    lineHeight: 1.0,
-                  }}
-                />
-              </div>
-              <div className="absolute -bottom-1 left-1/2 -translate-x-1/2 bg-background/80 backdrop-blur-sm text-xs text-muted-foreground px-2 py-0.5 rounded">
-                {pageNum}
+              <img
+                ref={(el) => {
+                  const current = pageRefs.current.get(pageNum) || {
+                    img: null,
+                    container: null,
+                  };
+                  current.img = el;
+                  pageRefs.current.set(pageNum, current);
+                }}
+                alt={`Page ${pageNum}`}
+                className="w-full h-full object-contain"
+                onLoad={(e) => {
+                  // Store actual dimensions for better virtualization
+                  const img = e.currentTarget;
+                  if (img.naturalWidth && img.naturalHeight) {
+                    pageDimensions.current.set(pageNum, {
+                      width: img.naturalWidth / scale,
+                      height: img.naturalHeight / scale,
+                    });
+                  }
+                }}
+                style={{
+                  display: loadedPages.current.has(pageNum) ? "block" : "none",
+                }}
+              />
+
+              {!loadedPages.current.has(pageNum) && (
+                <div className="absolute inset-0 flex items-center justify-center bg-muted/10">
+                  <div className="text-center">
+                    <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary mx-auto"></div>
+                    <p className="mt-2 text-sm text-muted-foreground">
+                      Loading page {pageNum}...
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Page number indicator */}
+              <div className="absolute bottom-2 right-2 bg-black/60 text-white text-xs px-2 py-1 rounded">
+                Page {pageNum}
               </div>
             </div>
           );

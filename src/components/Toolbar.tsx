@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useRef } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -12,17 +12,17 @@ import {
   Sun,
   RotateCw,
   SkipForward,
-  Search
-} from 'lucide-react';
-import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { Separator } from '@/components/ui/separator';
+  Search,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Separator } from "@/components/ui/separator";
 import {
   Tooltip,
   TooltipContent,
   TooltipProvider,
   TooltipTrigger,
-} from '@/components/ui/tooltip';
+} from "@/components/ui/tooltip";
 
 interface ToolbarProps {
   onFileSelect: (file: File, filePath?: string) => void;
@@ -57,7 +57,7 @@ export function Toolbar({
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file && file.type === 'application/pdf') {
+    if (file && file.type === "application/pdf") {
       // HTML input doesn't give us the path, so we pass undefined
       onFileSelect(file, undefined);
     }
@@ -66,36 +66,36 @@ export function Toolbar({
   const handleOpenFile = async () => {
     // Use Tauri's native file dialog to get both file and path
     try {
-      const { open } = await import('@tauri-apps/plugin-dialog');
+      const { open } = await import("@tauri-apps/plugin-dialog");
       const selected = await open({
         multiple: false,
-        filters: [{ name: 'PDF Files', extensions: ['pdf'] }],
+        filters: [{ name: "PDF Files", extensions: ["pdf"] }],
       });
-      
-      if (selected && typeof selected === 'string') {
+
+      if (selected && typeof selected === "string") {
+        console.log("[Toolbar] File selected:", selected);
+
         // We have the file path, read file info
-        const fileName = selected.split(/[/\\]/).pop() || 'document.pdf';
-        
-        // Create a minimal File object with the path
-        // The actual file reading will be done in Rust for large files
-        const response = await fetch(`file://${selected}`).catch(() => null);
-        
-        if (response) {
-          const blob = await response.blob();
-          const file = new File([blob], fileName, { type: 'application/pdf' });
-          onFileSelect(file, selected);
-        } else {
-          // If fetch fails (common with local files), create a placeholder File
-          // and let Rust read the file directly using the path
-          const placeholderBlob = new Blob([], { type: 'application/pdf' });
-          const file = new File([placeholderBlob], fileName, { type: 'application/pdf' });
-          // Set size property manually for threshold checking
-          Object.defineProperty(file, 'size', { value: Number.MAX_SAFE_INTEGER });
-          onFileSelect(file, selected);
-        }
+        const fileName = selected.split(/[/\\]/).pop() || "document.pdf";
+
+        // Create a placeholder File object with large size to always trigger path-based loading
+        // The actual file reading will be done in Rust using the path
+        // This avoids needing fs.stat permission since Rust has direct file access
+        const placeholderBlob = new Blob([], { type: "application/pdf" });
+        const file = new File([placeholderBlob], fileName, {
+          type: "application/pdf",
+        });
+        Object.defineProperty(file, "size", {
+          value: Number.MAX_SAFE_INTEGER,
+        });
+
+        console.log("[Toolbar] Using path-based loading for file:", fileName);
+        onFileSelect(file, selected);
+      } else {
+        console.log("[Toolbar] File selection cancelled");
       }
     } catch (err) {
-      console.error('[Toolbar] Error opening file dialog:', err);
+      console.error("[Toolbar] Error opening file dialog:", err);
       // Fallback to HTML file input
       fileInputRef.current?.click();
     }
@@ -123,16 +123,16 @@ export function Toolbar({
         {/* Sidebar Toggle */}
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              onClick={onToggleSidebar}
-            >
-              {isSidebarOpen ? <PanelLeftClose className="size-4" /> : <PanelLeft className="size-4" />}
+            <Button variant="ghost" size="icon-sm" onClick={onToggleSidebar}>
+              {isSidebarOpen ? (
+                <PanelLeftClose className="size-4" />
+              ) : (
+                <PanelLeft className="size-4" />
+              )}
             </Button>
           </TooltipTrigger>
           <TooltipContent>
-            <p>{isSidebarOpen ? 'Hide sidebar' : 'Show sidebar'}</p>
+            <p>{isSidebarOpen ? "Hide sidebar" : "Show sidebar"}</p>
           </TooltipContent>
         </Tooltip>
 
@@ -205,7 +205,9 @@ export function Toolbar({
                   onBlur={handlePageInputBlur}
                   className="w-12 h-7 text-center text-xs px-1 text-foreground"
                 />
-                <span className="text-muted-foreground text-xs">/ {numPages}</span>
+                <span className="text-muted-foreground text-xs">
+                  / {numPages}
+                </span>
               </div>
 
               <Tooltip>
@@ -321,16 +323,16 @@ export function Toolbar({
 
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              onClick={onToggleDarkMode}
-            >
-              {isDarkMode ? <Sun className="size-4" /> : <Moon className="size-4" />}
+            <Button variant="ghost" size="icon-sm" onClick={onToggleDarkMode}>
+              {isDarkMode ? (
+                <Sun className="size-4" />
+              ) : (
+                <Moon className="size-4" />
+              )}
             </Button>
           </TooltipTrigger>
           <TooltipContent>
-            <p>{isDarkMode ? 'Light mode' : 'Dark mode'}</p>
+            <p>{isDarkMode ? "Light mode" : "Dark mode"}</p>
           </TooltipContent>
         </Tooltip>
       </div>

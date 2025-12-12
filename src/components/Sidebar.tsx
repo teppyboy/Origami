@@ -1,192 +1,214 @@
-import { useEffect, useRef, useCallback, useState, useMemo } from 'react';
-import type { PDFiumDocument } from '@/lib/pdfium';
-import { renderPage } from '../utils/pdfHelpers';
-import { cn } from '@/lib/utils';
+import { useEffect, useRef, useCallback, useState, useMemo } from "react";
+import { cn } from "@/lib/utils";
 
 // Number of pages to preload around current page
 const PRELOAD_RANGE = 10;
 // Estimated thumbnail height including padding
-const THUMBNAIL_HEIGHT = 120; // Approximate height per thumbnail item
+const THUMBNAIL_HEIGHT = 120;
 // Virtualization buffer
 const VIRTUAL_BUFFER = 5;
 
 interface SidebarProps {
   totalPages: number;
-  getPageDocument: (pageNum: number) => PDFiumDocument | null;
-  getLocalPageNumber: (pageNum: number) => number;
+  getPageImage: (pageNum: number, scale: number) => string | null;
   currentPage: number;
   onPageSelect: (page: number) => void;
   isOpen: boolean;
+  scale?: number; // Scale for thumbnails
 }
 
-export function Sidebar({ totalPages, getPageDocument, getLocalPageNumber, currentPage, onPageSelect, isOpen }: SidebarProps) {
-  const thumbnailRefs = useRef<Map<number, HTMLCanvasElement>>(new Map());
-  const buttonRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
+export function Sidebar({
+  totalPages,
+  getPageImage,
+  currentPage,
+  onPageSelect,
+  isOpen,
+  scale = 0.2,
+}: SidebarProps) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const renderedPages = useRef<Set<number>>(new Set());
-  const [visiblePages, setVisiblePages] = useState<Set<number>>(new Set());
+  const [scrollTop, setScrollTop] = useState(0);
+  const thumbnailRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const loadedThumbnails = useRef<Set<number>>(new Set());
 
-  const thumbnailScale = 0.2; // Small thumbnails
+  // Calculate which thumbnails should be visible based on scroll position
+  const visibleRange = useMemo(() => {
+    if (!containerRef.current) return { start: 1, end: 10 };
 
-  // Calculate pages to render: visible pages + pages near current page
+    const containerHeight = containerRef.current.clientHeight;
+    const startIndex = Math.max(
+      1,
+      Math.floor(scrollTop / THUMBNAIL_HEIGHT) - VIRTUAL_BUFFER,
+    );
+    const endIndex = Math.min(
+      totalPages,
+      Math.ceil((scrollTop + containerHeight) / THUMBNAIL_HEIGHT) +
+        VIRTUAL_BUFFER,
+    );
+
+    return { start: startIndex, end: endIndex };
+  }, [scrollTop, totalPages]);
+
+  // Pages to render (visible + preload around current page)
   const pagesToRender = useMemo(() => {
     const pages = new Set<number>();
 
     // Add visible pages
-    visiblePages.forEach(page => pages.add(page));
-
-    // Add pages near current page
-    const start = Math.max(1, currentPage - PRELOAD_RANGE);
-    const end = Math.min(totalPages, currentPage + PRELOAD_RANGE);
-    for (let i = start; i <= end; i++) {
+    for (let i = visibleRange.start; i <= visibleRange.end; i++) {
       pages.add(i);
     }
 
-    return pages;
-  }, [visiblePages, currentPage, totalPages]);
-
-  // Render thumbnail for a specific page
-  const renderThumbnail = useCallback(async (pageNum: number) => {
-    const document = getPageDocument(pageNum);
-    if (!document) return;
-    if (renderedPages.current.has(pageNum)) return;
-
-    const canvas = thumbnailRefs.current.get(pageNum);
-    if (!canvas) return;
-
-    try {
-      const localPageNum = getLocalPageNumber(pageNum);
-      await renderPage(document, localPageNum, canvas, thumbnailScale);
-      renderedPages.current.add(pageNum);
-    } catch (error) {
-      console.error(`Error rendering thumbnail ${pageNum}:`, error);
+    // Add pages around current page for preloading
+    const preloadStart = Math.max(1, currentPage - PRELOAD_RANGE);
+    const preloadEnd = Math.min(totalPages, currentPage + PRELOAD_RANGE);
+    for (let i = preloadStart; i <= preloadEnd; i++) {
+      pages.add(i);
     }
-  }, [getPageDocument, getLocalPageNumber, thumbnailScale]);
 
-  // Reset rendered pages when totalPages changes (new PDF loaded)
+    return Array.from(pages).sort((a, b) => a - b);
+  }, [visibleRange, currentPage, totalPages]);
+
+  // Handle scroll events
+  const handleScroll = useCallback(() => {
+    if (containerRef.current) {
+      setScrollTop(containerRef.current.scrollTop);
+    }
+  }, []);
+
   useEffect(() => {
-    renderedPages.current.clear();
-  }, [totalPages]);
+    const container = containerRef.current;
+    if (!container) return;
 
-  // Track visible pages based on scroll position (faster than IntersectionObserver for virtualization)
+    container.addEventListener("scroll", handleScroll);
+    return () => container.removeEventListener("scroll", handleScroll);
+  }, [handleScroll]);
+
+  // Scroll to current page thumbnail
   useEffect(() => {
-    if (!containerRef.current || !isOpen) return;
+    if (!isOpen) return;
 
-    const handleScroll = () => {
-      const container = containerRef.current;
-      if (!container) return;
-      
-      const scrollTop = container.scrollTop;
-      const viewportHeight = container.clientHeight;
-      
-      // Calculate which pages are visible based on scroll position
-      const firstVisible = Math.max(1, Math.floor(scrollTop / THUMBNAIL_HEIGHT) + 1);
-      const lastVisible = Math.min(totalPages, Math.ceil((scrollTop + viewportHeight) / THUMBNAIL_HEIGHT) + 1);
-      
-      const newVisible = new Set<number>();
-      for (let i = firstVisible; i <= lastVisible; i++) {
-        newVisible.add(i);
+    const thumbnailEl = thumbnailRefs.current.get(currentPage);
+    if (thumbnailEl && containerRef.current) {
+      const containerRect = containerRef.current.getBoundingClientRect();
+      const thumbnailRect = thumbnailEl.getBoundingClientRect();
+
+      // Check if thumbnail is out of view
+      if (
+        thumbnailRect.top < containerRect.top ||
+        thumbnailRect.bottom > containerRect.bottom
+      ) {
+        thumbnailEl.scrollIntoView({ behavior: "smooth", block: "center" });
       }
-      
-      setVisiblePages(newVisible);
-    };
-
-    // Initial calculation
-    handleScroll();
-    
-    containerRef.current.addEventListener('scroll', handleScroll);
-    return () => containerRef.current?.removeEventListener('scroll', handleScroll);
-  }, [isOpen, totalPages]);
-
-  // Render thumbnails that should be rendered
-  useEffect(() => {
-    if (totalPages === 0 || !isOpen) return;
-
-    // Small delay to ensure canvas refs are set
-    const timeoutId = setTimeout(() => {
-      pagesToRender.forEach(pageNum => {
-        renderThumbnail(pageNum);
-      });
-    }, 50);
-
-    return () => clearTimeout(timeoutId);
-  }, [totalPages, isOpen, pagesToRender, renderThumbnail]);
-
-  // Scroll to current page thumbnail using scroll position
-  useEffect(() => {
-    if (!containerRef.current || !isOpen) return;
-
-    const targetScrollTop = (currentPage - 1) * THUMBNAIL_HEIGHT - containerRef.current.clientHeight / 2 + THUMBNAIL_HEIGHT / 2;
-    containerRef.current.scrollTo({
-      top: Math.max(0, targetScrollTop),
-      behavior: 'smooth'
-    });
+    }
   }, [currentPage, isOpen]);
 
-  // Calculate which pages should be in DOM for virtualization
-  // This must be before any early returns to follow Rules of Hooks
-  const sidebarPagesInDOM = useMemo(() => {
-    if (totalPages === 0) return [];
-    const pages = new Set<number>();
-    // Pages around current page
-    const start = Math.max(1, currentPage - PRELOAD_RANGE - VIRTUAL_BUFFER);
-    const end = Math.min(totalPages, currentPage + PRELOAD_RANGE + VIRTUAL_BUFFER);
-    for (let i = start; i <= end; i++) {
-      pages.add(i);
-    }
-    // Also add visible pages
-    visiblePages.forEach(page => pages.add(page));
-    return Array.from(pages).sort((a, b) => a - b);
-  }, [currentPage, totalPages, visiblePages]);
+  // Load thumbnail image
+  const loadThumbnail = useCallback(
+    (pageNum: number) => {
+      if (loadedThumbnails.current.has(pageNum)) {
+        return true;
+      }
 
-  // Total height for virtual scrolling
-  const totalSidebarHeight = totalPages * THUMBNAIL_HEIGHT;
+      const imageData = getPageImage(pageNum, scale);
+      if (imageData) {
+        loadedThumbnails.current.add(pageNum);
+        return true;
+      }
 
-  if (totalPages === 0 || !isOpen) return null;
+      return false;
+    },
+    [getPageImage, scale],
+  );
+
+  // Load thumbnails for visible pages
+  useEffect(() => {
+    // Don't try to load thumbnails if no PDF is loaded
+    if (totalPages === 0) return;
+
+    pagesToRender.forEach((pageNum) => {
+      loadThumbnail(pageNum);
+    });
+  }, [pagesToRender, loadThumbnail, totalPages]);
+
+  // Clear loaded thumbnails when scale changes
+  useEffect(() => {
+    loadedThumbnails.current.clear();
+  }, [scale]);
+
+  if (!isOpen) return null;
+
+  // Don't render sidebar if no PDF is loaded
+  if (totalPages === 0) return null;
 
   return (
-    <div className="w-24 border-r border-border bg-card flex flex-col overflow-hidden">
-      <div className="px-3 py-2 border-b border-border">
-        <h3 className="text-sm font-medium text-muted-foreground">Pages</h3>
-      </div>
-      <div ref={containerRef} className="flex-1 overflow-y-auto p-2">
-        {/* Virtual container */}
-        <div className="relative" style={{ height: totalSidebarHeight }}>
-          {sidebarPagesInDOM.map((pageNum) => (
-            <button
+    <div
+      ref={containerRef}
+      className="w-48 border-r border-border bg-muted/30 overflow-y-auto"
+      style={{ maxHeight: "100%" }}
+    >
+      <div
+        className="flex flex-col gap-2 p-2"
+        style={{ height: `${totalPages * THUMBNAIL_HEIGHT}px` }}
+      >
+        {Array.from({ length: totalPages }, (_, i) => i + 1).map((pageNum) => {
+          const shouldRender = pagesToRender.includes(pageNum);
+          const isCurrentPage = pageNum === currentPage;
+          const isLoaded = loadedThumbnails.current.has(pageNum);
+          const imageData = isLoaded ? getPageImage(pageNum, scale) : null;
+
+          if (!shouldRender) {
+            // Placeholder for virtualization
+            return (
+              <div
+                key={pageNum}
+                style={{
+                  height: `${THUMBNAIL_HEIGHT - 8}px`,
+                  minHeight: `${THUMBNAIL_HEIGHT - 8}px`,
+                }}
+              />
+            );
+          }
+
+          return (
+            <div
               key={pageNum}
               ref={(el) => {
-                if (el) buttonRefs.current.set(pageNum, el);
+                if (el) {
+                  thumbnailRefs.current.set(pageNum, el);
+                } else {
+                  thumbnailRefs.current.delete(pageNum);
+                }
               }}
-              data-page={pageNum}
-              onClick={() => onPageSelect(pageNum)}
               className={cn(
-                "absolute left-0 right-0 p-1.5 rounded-md transition-colors flex flex-col items-center gap-1",
-                "hover:bg-accent",
-                currentPage === pageNum && "bg-accent ring-2 ring-primary"
+                "flex flex-col items-center cursor-pointer rounded border-2 p-1 transition-colors bg-white hover:bg-accent",
+                isCurrentPage
+                  ? "border-primary ring-2 ring-primary"
+                  : "border-transparent",
               )}
+              onClick={() => onPageSelect(pageNum)}
               style={{
-                top: (pageNum - 1) * THUMBNAIL_HEIGHT,
-                height: THUMBNAIL_HEIGHT - 8, // Account for spacing
+                minHeight: `${THUMBNAIL_HEIGHT - 8}px`,
               }}
             >
-              <div className="bg-white shadow-sm rounded overflow-hidden flex-1 flex items-center justify-center">
-                <canvas
-                  ref={(el) => {
-                    if (el) thumbnailRefs.current.set(pageNum, el);
-                  }}
-                  className="block max-w-full max-h-full"
-                />
+              <div className="relative w-full flex items-center justify-center flex-1 bg-muted/20">
+                {imageData ? (
+                  <img
+                    src={`data:image/png;base64,${imageData}`}
+                    alt={`Page ${pageNum}`}
+                    className="max-w-full max-h-full object-contain"
+                    loading="lazy"
+                  />
+                ) : (
+                  <div className="flex items-center justify-center h-full">
+                    <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-primary"></div>
+                  </div>
+                )}
               </div>
-              <span className={cn(
-                "text-xs",
-                currentPage === pageNum ? "text-primary font-medium" : "text-muted-foreground"
-              )}>
+              <div className="text-xs text-center text-muted-foreground mt-1">
                 {pageNum}
-              </span>
-            </button>
-          ))}
-        </div>
+              </div>
+            </div>
+          );
+        })}
       </div>
     </div>
   );

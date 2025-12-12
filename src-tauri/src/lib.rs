@@ -3,7 +3,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use lopdf::Document as LopdfDocument;
 use memchr::memmem;
 use once_cell::sync::Lazy;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use pdf_extract::{output_doc_page, Document, PlainTextOutput};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,10 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::process::Command;
 use std::sync::Arc;
+
+// MuPDF for rendering
+use image::{ImageBuffer, Rgb, RgbImage};
+use mupdf::{Document as MupdfDocument, Matrix};
 
 /// Number of pages per chunk
 /// Reduced to 32 pages to keep chunk sizes under Tauri IPC limits (~50MB target)
@@ -35,6 +39,10 @@ static CHUNK_CACHE: Lazy<RwLock<Option<ChunkCache>>> = Lazy::new(|| RwLock::new(
 
 // Flag to track if text extraction is in progress
 static TEXT_EXTRACTION_IN_PROGRESS: Lazy<RwLock<bool>> = Lazy::new(|| RwLock::new(false));
+
+// Mutex map for chunk extraction to prevent concurrent extraction of the same chunk
+static CHUNK_EXTRACTION_LOCKS: Lazy<RwLock<HashMap<u32, Arc<Mutex<()>>>>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
 
 /// Cached PDF text content for fast searching (ASCII normalized)
 #[derive(Clone)]
@@ -95,9 +103,7 @@ fn default_max_results() -> usize {
 
 impl Default for SearchOptions {
     fn default() -> Self {
-        Self {
-            max_results: 1000,
-        }
+        Self { max_results: 1000 }
     }
 }
 
@@ -115,8 +121,8 @@ fn init_pdf_chunks(pdf_base64: String) -> Result<ChunkInfo, String> {
     println!("[Rust] PDF bytes decoded, size: {} bytes", pdf_bytes.len());
 
     // Load PDF to get page count
-    let doc = LopdfDocument::load_mem(&pdf_bytes)
-        .map_err(|e| format!("Failed to load PDF: {}", e))?;
+    let doc =
+        LopdfDocument::load_mem(&pdf_bytes).map_err(|e| format!("Failed to load PDF: {}", e))?;
 
     let total_pages = doc.get_pages().len() as u32;
     let num_chunks = (total_pages + CHUNK_SIZE - 1) / CHUNK_SIZE;
@@ -151,13 +157,13 @@ fn init_pdf_chunks(pdf_base64: String) -> Result<ChunkInfo, String> {
     let pdf_for_text = Arc::clone(&pdf_arc);
     std::thread::spawn(move || {
         let result = extract_text_for_search(&pdf_for_text);
-        
+
         // Mark extraction as complete
         {
             let mut flag = TEXT_EXTRACTION_IN_PROGRESS.write();
             *flag = false;
         }
-        
+
         if let Err(e) = result {
             eprintln!("[Rust] Background text extraction failed: {}", e);
         }
@@ -176,14 +182,14 @@ fn init_pdf_chunks(pdf_base64: String) -> Result<ChunkInfo, String> {
 #[tauri::command]
 fn init_pdf_from_path(file_path: String) -> Result<ChunkInfo, String> {
     println!("[Rust] init_pdf_from_path called: {}", file_path);
-    
+
     let start_time = std::time::Instant::now();
 
     // Get file size to decide strategy
     let file_size = std::fs::metadata(&file_path)
         .map_err(|e| format!("Failed to get file metadata: {}", e))?
         .len();
-    
+
     println!("[Rust] PDF file size: {} bytes", file_size);
 
     // For large files (>100MB), use qpdf which is much faster
@@ -192,18 +198,21 @@ fn init_pdf_from_path(file_path: String) -> Result<ChunkInfo, String> {
         get_page_count_qpdf(&file_path)?
     } else {
         // For smaller files, use lopdf (still fast enough)
-        let pdf_bytes = std::fs::read(&file_path)
-            .map_err(|e| format!("Failed to read file: {}", e))?;
+        let pdf_bytes =
+            std::fs::read(&file_path).map_err(|e| format!("Failed to read file: {}", e))?;
         let doc = LopdfDocument::load_mem(&pdf_bytes)
             .map_err(|e| format!("Failed to load PDF: {}", e))?;
         doc.get_pages().len() as u32
     };
-    
+
     let num_chunks = (total_pages + CHUNK_SIZE - 1) / CHUNK_SIZE;
 
     println!(
         "[Rust] PDF has {} pages, will be split into {} chunks of {} pages each (took {:?})",
-        total_pages, num_chunks, CHUNK_SIZE, start_time.elapsed()
+        total_pages,
+        num_chunks,
+        CHUNK_SIZE,
+        start_time.elapsed()
     );
 
     // Store file path for qpdf-based chunk extraction
@@ -228,13 +237,13 @@ fn init_pdf_from_path(file_path: String) -> Result<ChunkInfo, String> {
     let file_path_clone = file_path.clone();
     std::thread::spawn(move || {
         let result = extract_text_for_search_from_path(&file_path_clone);
-        
+
         // Mark extraction as complete
         {
             let mut flag = TEXT_EXTRACTION_IN_PROGRESS.write();
             *flag = false;
         }
-        
+
         if let Err(e) = result {
             eprintln!("[Rust] Background text extraction failed: {}", e);
         }
@@ -256,92 +265,115 @@ fn get_page_count_qpdf(file_path: &str) -> Result<u32, String> {
         .args(["--show-npages", file_path])
         .output()
         .map_err(|e| format!("Failed to run qpdf: {}", e))?;
-    
+
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("qpdf failed: {}", stderr));
     }
-    
+
     let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout.trim().parse::<u32>()
+    stdout
+        .trim()
+        .parse::<u32>()
         .map_err(|e| format!("Failed to parse page count: {}", e))
 }
 
 /// Extract a chunk using qpdf (blazingly fast for large files)
 /// Returns raw bytes for efficient Tauri 2.x binary transfer
-fn extract_chunk_qpdf(file_path: &str, chunk_index: u32, total_pages: u32) -> Result<Vec<u8>, String> {
+fn extract_chunk_qpdf(
+    file_path: &str,
+    chunk_index: u32,
+    total_pages: u32,
+) -> Result<Vec<u8>, String> {
     let qpdf_path = get_qpdf_path()
         .ok_or_else(|| "qpdf not found (checked next to exe and system path)".to_string())?;
     let start_page = chunk_index * CHUNK_SIZE + 1;
     let end_page = ((chunk_index + 1) * CHUNK_SIZE).min(total_pages);
-    
+
     println!(
         "[Rust] Extracting chunk {} (pages {}-{}) using qpdf",
         chunk_index, start_page, end_page
     );
-    
+
     let start_time = std::time::Instant::now();
-    
+
     // Create temp file for output
     let temp_dir = std::env::temp_dir();
-    let temp_file = temp_dir.join(format!("origami_chunk_{}_{}.pdf", chunk_index, std::process::id()));
+    let temp_file = temp_dir.join(format!(
+        "origami_chunk_{}_{}.pdf",
+        chunk_index,
+        std::process::id()
+    ));
     let temp_path = temp_file.to_string_lossy().to_string();
-    
+
     // Run qpdf to extract page range
     let page_range = format!("{}-{}", start_page, end_page);
     let output = Command::new(qpdf_path)
         .args([
             file_path,
-            "--pages", file_path, &page_range, "--",
+            "--pages",
+            file_path,
+            &page_range,
+            "--",
             &temp_path,
         ])
         .output()
         .map_err(|e| format!("Failed to run qpdf: {}", e))?;
-    
+
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("qpdf extraction failed: {}", stderr));
     }
-    
+
     // Read the extracted chunk
-    let chunk_bytes = std::fs::read(&temp_file)
-        .map_err(|e| format!("Failed to read extracted chunk: {}", e))?;
-    
+    let chunk_bytes =
+        std::fs::read(&temp_file).map_err(|e| format!("Failed to read extracted chunk: {}", e))?;
+
     // Delete temp file
     let _ = std::fs::remove_file(&temp_file);
-    
+
     println!(
         "[Rust] Chunk {} extracted: {} bytes (took {:?})",
-        chunk_index, chunk_bytes.len(), start_time.elapsed()
+        chunk_index,
+        chunk_bytes.len(),
+        start_time.elapsed()
     );
-    
+
     Ok(chunk_bytes)
 }
 
 /// Extract text from PDF file path for search functionality using pdftotext
 fn extract_text_for_search_from_path(file_path: &str) -> Result<(), String> {
     let start_time = std::time::Instant::now();
-    println!("[Rust] Starting text extraction for search from: {}", file_path);
-    
+    println!(
+        "[Rust] Starting text extraction for search from: {}",
+        file_path
+    );
+
     // Get total pages first
     let total_pages = get_page_count_qpdf(file_path)?;
     println!("[Rust] Total pages to extract text from: {}", total_pages);
-    
+
     // Try pdftotext extraction first (much faster for large files)
     match extract_text_with_pdftotext(file_path, total_pages) {
         Ok(()) => {
-            println!("[Rust] Text extraction completed using pdftotext in {:?}", start_time.elapsed());
+            println!(
+                "[Rust] Text extraction completed using pdftotext in {:?}",
+                start_time.elapsed()
+            );
             return Ok(());
         }
         Err(e) => {
-            println!("[Rust] pdftotext extraction failed, falling back to pdf-extract: {}", e);
+            println!(
+                "[Rust] pdftotext extraction failed, falling back to pdf-extract: {}",
+                e
+            );
         }
     }
-    
+
     // Fallback to pdf-extract
-    let pdf_bytes = std::fs::read(file_path)
-        .map_err(|e| format!("Failed to read file: {}", e))?;
-    
+    let pdf_bytes = std::fs::read(file_path).map_err(|e| format!("Failed to read file: {}", e))?;
+
     extract_text_for_search(&pdf_bytes)
 }
 
@@ -355,27 +387,36 @@ fn get_pdftotext_path() -> Option<String> {
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {
             // Check external/poppler/pdftotext.exe
-            let external_pdftotext = exe_dir.join("external").join("poppler").join("pdftotext.exe");
+            let external_pdftotext = exe_dir
+                .join("external")
+                .join("poppler")
+                .join("pdftotext.exe");
             if external_pdftotext.exists() {
                 println!("[Rust] Found pdftotext at: {:?}", external_pdftotext);
                 return Some(external_pdftotext.to_string_lossy().to_string());
             }
-            
+
             // Also check directly next to executable as fallback
             let local_pdftotext = exe_dir.join("pdftotext.exe");
             if local_pdftotext.exists() {
-                println!("[Rust] Found pdftotext next to executable: {:?}", local_pdftotext);
+                println!(
+                    "[Rust] Found pdftotext next to executable: {:?}",
+                    local_pdftotext
+                );
                 return Some(local_pdftotext.to_string_lossy().to_string());
             }
         }
     }
-    
+
     // Fall back to system path
     if std::path::Path::new(PDFTOTEXT_FALLBACK_PATH).exists() {
-        println!("[Rust] Found pdftotext at system path: {}", PDFTOTEXT_FALLBACK_PATH);
+        println!(
+            "[Rust] Found pdftotext at system path: {}",
+            PDFTOTEXT_FALLBACK_PATH
+        );
         return Some(PDFTOTEXT_FALLBACK_PATH.to_string());
     }
-    
+
     None
 }
 
@@ -391,7 +432,7 @@ fn get_qpdf_path() -> Option<String> {
                 println!("[Rust] Found qpdf at: {:?}", external_qpdf);
                 return Some(external_qpdf.to_string_lossy().to_string());
             }
-            
+
             // Also check directly next to executable as fallback
             let local_qpdf = exe_dir.join("qpdf.exe");
             if local_qpdf.exists() {
@@ -400,13 +441,13 @@ fn get_qpdf_path() -> Option<String> {
             }
         }
     }
-    
+
     // Fall back to system path
     if std::path::Path::new(QPDF_FALLBACK_PATH).exists() {
         println!("[Rust] Found qpdf at system path: {}", QPDF_FALLBACK_PATH);
         return Some(QPDF_FALLBACK_PATH.to_string());
     }
-    
+
     None
 }
 
@@ -415,87 +456,100 @@ fn extract_text_with_pdftotext(file_path: &str, total_pages: u32) -> Result<(), 
     // Check if pdftotext exists
     let pdftotext_path = get_pdftotext_path()
         .ok_or_else(|| "pdftotext not found (checked next to exe and system path)".to_string())?;
-    
-    println!("[Rust] Extracting text using pdftotext for {} pages...", total_pages);
+
+    println!(
+        "[Rust] Extracting text using pdftotext for {} pages...",
+        total_pages
+    );
     let start_time = std::time::Instant::now();
-    
+
     // Extract all text at once - pdftotext handles the entire PDF efficiently
     // Using -raw to get plain text without layout (faster)
     let output = Command::new(&pdftotext_path)
         .args([
-            "-enc", "UTF-8",
-            "-eol", "unix",
-            file_path,
-            "-",  // output to stdout
+            "-enc", "UTF-8", "-eol", "unix", file_path, "-", // output to stdout
         ])
         .output()
         .map_err(|e| format!("Failed to run pdftotext: {}", e))?;
-    
+
     if !output.status.success() {
-        return Err(format!("pdftotext failed: {}", String::from_utf8_lossy(&output.stderr)));
+        return Err(format!(
+            "pdftotext failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
     }
-    
+
     let full_text = String::from_utf8_lossy(&output.stdout);
-    println!("[Rust] pdftotext extracted {} bytes of text in {:?}", full_text.len(), start_time.elapsed());
-    
+    println!(
+        "[Rust] pdftotext extracted {} bytes of text in {:?}",
+        full_text.len(),
+        start_time.elapsed()
+    );
+
     // For now, store all text as page 1 since pdftotext doesn't give us page boundaries easily
     // We could use form feed characters (\x0c) to split pages if needed
     let mut all_pages: HashMap<u32, String> = HashMap::new();
-    
+
     // Split by form feed character (page break)
     let pages: Vec<&str> = full_text.split('\x0c').collect();
     println!("[Rust] Found {} pages from form feed splits", pages.len());
-    
+
     let mut sample_shown = false;
     for (idx, page_text) in pages.iter().enumerate() {
         let page_num = (idx + 1) as u32;
         let ascii_text = normalize_to_ascii(page_text);
-        
+
         if !ascii_text.trim().is_empty() {
             // Show sample from first page with text
             if !sample_shown {
                 let sample: String = ascii_text.chars().take(100).collect();
-                let clean_sample = sample.replace('\n', " ").replace('\r', "").replace("  ", " ");
+                let clean_sample = sample
+                    .replace('\n', " ")
+                    .replace('\r', "")
+                    .replace("  ", " ");
                 println!("[Rust] Sample text: {:?}", clean_sample.trim());
                 sample_shown = true;
             }
             all_pages.insert(page_num, ascii_text);
         }
     }
-    
+
     let num_pages = all_pages.len();
     println!(
         "[Rust] Text extracted from {}/{} pages using pdftotext (ASCII normalized) in {:?}",
-        num_pages, total_pages, start_time.elapsed()
+        num_pages,
+        total_pages,
+        start_time.elapsed()
     );
-    
+
     // Write extracted text to a debug file
     let debug_file_path = format!("{}.extracted_text.txt", file_path);
     println!("[Rust] Writing extracted text to: {}", debug_file_path);
-    
+
     let mut debug_content = String::new();
     let mut sorted_pages: Vec<_> = all_pages.iter().collect();
     sorted_pages.sort_by_key(|(page_num, _)| *page_num);
-    
+
     for (page_num, text) in sorted_pages {
         debug_content.push_str(&format!("\n===== PAGE {} =====\n", page_num));
         debug_content.push_str(text);
         debug_content.push_str("\n");
     }
-    
+
     match std::fs::write(&debug_file_path, &debug_content) {
-        Ok(_) => println!("[Rust] Debug text file written successfully ({} bytes)", debug_content.len()),
+        Ok(_) => println!(
+            "[Rust] Debug text file written successfully ({} bytes)",
+            debug_content.len()
+        ),
         Err(e) => println!("[Rust] Warning: Failed to write debug text file: {}", e),
     }
-    
+
     // Store in text cache
     {
         let mut write_guard = PDF_CACHE.write();
-        *write_guard = Some(PdfTextCache {
-            pages: all_pages,
-        });
+        *write_guard = Some(PdfTextCache { pages: all_pages });
     }
-    
+
     Ok(())
 }
 
@@ -525,11 +579,14 @@ fn extract_text_for_search(pdf_bytes: &[u8]) -> Result<(), String> {
     page_nums.sort_unstable();
 
     let total_pages = page_nums.len();
-    println!("[Rust] Extracting text from {} pages using pdf-extract", total_pages);
+    println!(
+        "[Rust] Extracting text from {} pages using pdf-extract",
+        total_pages
+    );
 
     let mut last_progress = 0;
     let mut last_sample = String::new();
-    
+
     for (idx, page_num) in page_nums.iter().enumerate() {
         let mut page_buffer = String::new();
         {
@@ -547,23 +604,28 @@ fn extract_text_for_search(pdf_bytes: &[u8]) -> Result<(), String> {
 
         // Normalize to ASCII - keep only ASCII chars and convert to lowercase
         let ascii_text = normalize_to_ascii(&page_buffer);
-        
+
         // Capture sample for logging
         if last_sample.is_empty() && !ascii_text.trim().is_empty() {
             last_sample = ascii_text.chars().take(100).collect();
         }
-        
+
         page_map.insert(*page_num, ascii_text);
-        
+
         // Log progress every 10%
         let progress = ((idx + 1) * 100) / total_pages;
         if progress >= last_progress + 10 {
             println!(
                 "[Rust] Text extraction progress: {}/{} pages ({}%)",
-                idx + 1, total_pages, progress
+                idx + 1,
+                total_pages,
+                progress
             );
             if !last_sample.is_empty() {
-                println!("[Rust] Sample text: {:?}", last_sample.replace('\n', " ").replace('\r', ""));
+                println!(
+                    "[Rust] Sample text: {:?}",
+                    last_sample.replace('\n', " ").replace('\r', "")
+                );
                 last_sample.clear();
             }
             last_progress = progress;
@@ -573,15 +635,14 @@ fn extract_text_for_search(pdf_bytes: &[u8]) -> Result<(), String> {
     let num_pages = page_map.len() as u32;
     println!(
         "[Rust] Text extracted from {} pages (ASCII normalized) in {:?}",
-        num_pages, start_time.elapsed()
+        num_pages,
+        start_time.elapsed()
     );
 
     // Store in text cache
     {
         let mut write_guard = PDF_CACHE.write();
-        *write_guard = Some(PdfTextCache {
-            pages: page_map,
-        });
+        *write_guard = Some(PdfTextCache { pages: page_map });
     }
 
     Ok(())
@@ -595,7 +656,7 @@ fn extract_text_for_search(pdf_bytes: &[u8]) -> Result<(), String> {
 fn normalize_to_ascii(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut last_was_space = true; // Start true to skip leading spaces
-    
+
     for c in text.chars() {
         let normalized = if c.is_ascii() {
             // Convert tabs, newlines, and other whitespace to space
@@ -608,7 +669,7 @@ fn normalize_to_ascii(text: &str) -> String {
             // Replace non-ASCII with space to preserve word boundaries
             ' '
         };
-        
+
         // Collapse multiple spaces into one
         if normalized == ' ' {
             if !last_was_space {
@@ -620,12 +681,12 @@ fn normalize_to_ascii(text: &str) -> String {
             last_was_space = false;
         }
     }
-    
+
     // Trim trailing space
     if result.ends_with(' ') {
         result.pop();
     }
-    
+
     result
 }
 
@@ -657,11 +718,9 @@ async fn get_pdf_chunk(chunk_index: u32) -> Result<Vec<u8>, String> {
     }
 
     // Extract the chunk in a blocking task to avoid freezing the UI
-    let chunk_data = tauri::async_runtime::spawn_blocking(move || {
-        extract_chunk(chunk_index)
-    })
-    .await
-    .map_err(|e| format!("Task join error: {}", e))??;
+    let chunk_data = tauri::async_runtime::spawn_blocking(move || extract_chunk(chunk_index))
+        .await
+        .map_err(|e| format!("Task join error: {}", e))??;
 
     // Cache the chunk (write lock)
     {
@@ -682,7 +741,10 @@ const FILE_TRANSFER_THRESHOLD: usize = 50 * 1024 * 1024;
 /// Returns the file path for large chunks, or empty string for small chunks (use get_pdf_chunk)
 #[tauri::command]
 async fn get_pdf_chunk_as_file(chunk_index: u32) -> Result<String, String> {
-    println!("[Rust] get_pdf_chunk_as_file called for chunk {}", chunk_index);
+    println!(
+        "[Rust] get_pdf_chunk_as_file called for chunk {}",
+        chunk_index
+    );
 
     // First check if already cached
     let chunk_data = {
@@ -706,11 +768,9 @@ async fn get_pdf_chunk_as_file(chunk_index: u32) -> Result<String, String> {
         Some(data) => data,
         None => {
             // Extract the chunk
-            let data = tauri::async_runtime::spawn_blocking(move || {
-                extract_chunk(chunk_index)
-            })
-            .await
-            .map_err(|e| format!("Task join error: {}", e))??;
+            let data = tauri::async_runtime::spawn_blocking(move || extract_chunk(chunk_index))
+                .await
+                .map_err(|e| format!("Task join error: {}", e))??;
 
             // Cache the chunk
             {
@@ -725,7 +785,11 @@ async fn get_pdf_chunk_as_file(chunk_index: u32) -> Result<String, String> {
 
     // Check if chunk is large enough to need file-based transfer
     if chunk_data.len() < FILE_TRANSFER_THRESHOLD {
-        println!("[Rust] Chunk {} is small ({} bytes), use get_pdf_chunk instead", chunk_index, chunk_data.len());
+        println!(
+            "[Rust] Chunk {} is small ({} bytes), use get_pdf_chunk instead",
+            chunk_index,
+            chunk_data.len()
+        );
         return Ok(String::new()); // Empty string means use get_pdf_chunk
     }
 
@@ -739,7 +803,9 @@ async fn get_pdf_chunk_as_file(chunk_index: u32) -> Result<String, String> {
 
     println!(
         "[Rust] Chunk {} written to file: {} ({} bytes)",
-        chunk_index, temp_path, chunk_data.len()
+        chunk_index,
+        temp_path,
+        chunk_data.len()
     );
 
     Ok(temp_path)
@@ -895,10 +961,7 @@ fn evict_distant_chunks(current_chunk: u32) {
             for idx in to_evict {
                 cache.chunks.remove(&idx);
             }
-            println!(
-                "[Rust] Cache now has {} chunks",
-                cache.chunks.len()
-            );
+            println!("[Rust] Cache now has {} chunks", cache.chunks.len());
         }
     }
 }
@@ -907,6 +970,32 @@ fn evict_distant_chunks(current_chunk: u32) {
 /// Uses qpdf for file-based PDFs (fast), lopdf for in-memory PDFs
 /// Returns raw bytes for efficient Tauri 2.x binary transfer
 fn extract_chunk(chunk_index: u32) -> Result<Vec<u8>, String> {
+    // Get or create a lock for this specific chunk
+    let lock = {
+        let mut locks = CHUNK_EXTRACTION_LOCKS.write();
+        locks
+            .entry(chunk_index)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    };
+
+    // Acquire the lock for this chunk to prevent concurrent extraction
+    let _guard = lock.lock();
+
+    // Check again if the chunk was extracted while we were waiting for the lock
+    {
+        let cache_guard = CHUNK_CACHE.read();
+        if let Some(cache) = cache_guard.as_ref() {
+            if let Some(chunk_data) = cache.chunks.get(&chunk_index) {
+                println!(
+                    "[Rust] Chunk {} already extracted while waiting for lock",
+                    chunk_index
+                );
+                return Ok(chunk_data.clone());
+            }
+        }
+    }
+
     let (file_path, original_pdf, total_pages) = {
         let cache_guard = CHUNK_CACHE.read();
         let cache = cache_guard
@@ -943,9 +1032,11 @@ fn extract_chunk(chunk_index: u32) -> Result<Vec<u8>, String> {
 
     // Collect page numbers to delete (pages outside our chunk range)
     // Pre-allocate with estimated capacity
-    let estimated_delete_count = sorted_pages.len().saturating_sub((end_page - start_page + 1) as usize);
+    let estimated_delete_count = sorted_pages
+        .len()
+        .saturating_sub((end_page - start_page + 1) as usize);
     let mut pages_to_delete: Vec<u32> = Vec::with_capacity(estimated_delete_count);
-    
+
     for &page_num in &sorted_pages {
         if page_num < start_page || page_num > end_page {
             pages_to_delete.push(page_num);
@@ -1067,7 +1158,7 @@ fn search_pdf(query: String, options: Option<SearchOptions>) -> Result<SearchRes
 
     // Normalize query to ASCII lowercase (same as indexed text)
     let search_pattern = normalize_to_ascii(&query);
-    
+
     println!("[Rust] Normalized search pattern: {:?}", search_pattern);
 
     // Get sorted page numbers for deterministic ordering
@@ -1079,7 +1170,7 @@ fn search_pdf(query: String, options: Option<SearchOptions>) -> Result<SearchRes
         .par_iter()
         .filter_map(|&page_num| {
             let page_text = cache.pages.get(&page_num)?;
-            
+
             // Use memchr's SIMD-optimized substring finder
             let finder = memmem::Finder::new(search_pattern.as_bytes());
             if finder.find(page_text.as_bytes()).is_some() {
@@ -1095,7 +1186,10 @@ fn search_pdf(query: String, options: Option<SearchOptions>) -> Result<SearchRes
     pages.sort_unstable();
     pages.truncate(options.max_results);
 
-    println!("[Rust] Search complete. Found {} pages with matches", pages.len());
+    println!(
+        "[Rust] Search complete. Found {} pages with matches",
+        pages.len()
+    );
 
     Ok(SearchResults {
         total: pages.len(),
@@ -1119,12 +1213,345 @@ fn get_page_text(page: u32) -> Result<String, String> {
         .ok_or_else(|| format!("Page {} not found", page))
 }
 
+/// Render a PDF page to PNG using MuPDF
+/// Returns base64-encoded PNG image data
+#[tauri::command]
+async fn render_page_mupdf(
+    pdf_bytes: Vec<u8>,
+    page_num: u32,
+    scale: f32,
+) -> Result<String, String> {
+    println!(
+        "[Rust] render_page_mupdf called for page {}, scale {}",
+        page_num, scale
+    );
+
+    // Spawn blocking task for MuPDF rendering
+    let image_data = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        // Load PDF with MuPDF
+        let doc = MupdfDocument::from_bytes(&pdf_bytes, "application/pdf")
+            .map_err(|e| format!("Failed to open PDF with MuPDF: {}", e))?;
+
+        let page_count =
+            doc.page_count()
+                .map_err(|e| format!("Failed to get page count: {}", e))? as u32;
+
+        if page_num < 1 || page_num > page_count {
+            return Err(format!(
+                "Invalid page number: {} (document has {} pages)",
+                page_num, page_count
+            ));
+        }
+
+        // Load the page (MuPDF uses 0-based indexing)
+        let page = doc
+            .load_page((page_num - 1) as i32)
+            .map_err(|e| format!("Failed to load page {}: {}", page_num, e))?;
+
+        // Get page bounds
+        let bounds = page
+            .bounds()
+            .map_err(|e| format!("Failed to get page bounds: {}", e))?;
+
+        // Calculate dimensions with scale
+        let width = (bounds.x1 - bounds.x0) * scale;
+        let height = (bounds.y1 - bounds.y0) * scale;
+
+        // Create a scaling matrix
+        let matrix = Matrix::new_scale(scale, scale);
+
+        // Render to pixmap
+        let colorspace = mupdf::Colorspace::device_rgb();
+        let pixmap = page
+            .to_pixmap(&matrix, &colorspace, false, true)
+            .map_err(|e| format!("Failed to render page to pixmap: {}", e))?;
+
+        // Get pixmap dimensions and data
+        let pixmap_width = pixmap.width() as u32;
+        let pixmap_height = pixmap.height() as u32;
+        let samples = pixmap.samples();
+
+        // MuPDF pixmap data is in RGB format, convert to image crate format
+        let img: RgbImage = ImageBuffer::from_fn(pixmap_width, pixmap_height, |x, y| {
+            let offset = ((y * pixmap_width + x) * 3) as usize;
+            if offset + 2 < samples.len() {
+                Rgb([samples[offset], samples[offset + 1], samples[offset + 2]])
+            } else {
+                Rgb([255, 255, 255]) // White fallback
+            }
+        });
+
+        // Encode to PNG
+        let mut png_data = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut png_data),
+            image::ImageFormat::Png,
+        )
+        .map_err(|e| format!("Failed to encode PNG: {}", e))?;
+
+        println!(
+            "[Rust] Page {} rendered: {}x{} pixels, {} bytes PNG",
+            page_num,
+            pixmap_width,
+            pixmap_height,
+            png_data.len()
+        );
+
+        Ok(png_data)
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))??;
+
+    // Encode to base64
+    let base64_image = STANDARD.encode(&image_data);
+    Ok(base64_image)
+}
+
+/// Render a PDF page from chunk to PNG using MuPDF
+/// Takes chunk_index and local page number within that chunk
+#[tauri::command]
+async fn render_page_from_chunk_mupdf(
+    chunk_index: u32,
+    local_page: u32,
+    scale: f32,
+) -> Result<String, String> {
+    println!(
+        "[Rust] render_page_from_chunk_mupdf called for chunk {}, local page {}, scale {}",
+        chunk_index, local_page, scale
+    );
+
+    // Get the chunk bytes
+    let (num_chunks, chunk_data_opt) = {
+        let cache_guard = CHUNK_CACHE.read();
+        let cache = cache_guard
+            .as_ref()
+            .ok_or_else(|| "No PDF loaded. Call init_pdf_chunks first.".to_string())?;
+
+        if chunk_index >= cache.num_chunks {
+            return Err(format!(
+                "Chunk index {} out of range (0-{})",
+                chunk_index,
+                cache.num_chunks - 1
+            ));
+        }
+
+        let num_chunks = cache.num_chunks;
+        let chunk_data_opt = cache.chunks.get(&chunk_index).cloned();
+        (num_chunks, chunk_data_opt)
+    }; // Lock released here
+
+    let chunk_bytes = if let Some(chunk_data) = chunk_data_opt {
+        chunk_data
+    } else {
+        // Need to extract chunk first
+        let data = tauri::async_runtime::spawn_blocking(move || extract_chunk(chunk_index))
+            .await
+            .map_err(|e| format!("Task join error: {}", e))??;
+
+        // Cache it
+        {
+            let mut cache = CHUNK_CACHE.write();
+            if let Some(ref mut c) = *cache {
+                c.chunks.insert(chunk_index, data.clone());
+            }
+        }
+        data
+    };
+
+    // Render using MuPDF
+    render_page_mupdf(chunk_bytes, local_page, scale).await
+}
+
+/// Render multiple pages in parallel using MuPDF
+/// Returns a map of global page numbers to base64-encoded PNG images
+#[tauri::command]
+async fn render_pages_parallel_mupdf(
+    page_numbers: Vec<u32>,
+    scale: f32,
+) -> Result<HashMap<u32, String>, String> {
+    println!(
+        "[Rust] render_pages_parallel_mupdf called for {} pages at scale {}",
+        page_numbers.len(),
+        scale
+    );
+
+    if page_numbers.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let start_time = std::time::Instant::now();
+
+    // Group pages by their chunks
+    let mut pages_by_chunk: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &page_num in &page_numbers {
+        let chunk_index = get_chunk_for_page(page_num);
+        pages_by_chunk
+            .entry(chunk_index)
+            .or_insert_with(Vec::new)
+            .push(page_num);
+    }
+
+    println!(
+        "[Rust] Pages span {} chunks: {:?}",
+        pages_by_chunk.len(),
+        pages_by_chunk.keys().collect::<Vec<_>>()
+    );
+
+    // Render pages in parallel using rayon
+    let results: Vec<(u32, Result<String, String>)> =
+        tauri::async_runtime::spawn_blocking(move || {
+            page_numbers
+                .par_iter()
+                .map(|&page_num| {
+                    let result: Result<String, String> = (|| {
+                        let chunk_index = get_chunk_for_page(page_num);
+
+                        // Get chunk bytes
+                        let chunk_bytes = {
+                            let cache_guard = CHUNK_CACHE.read();
+                            let cache = cache_guard
+                                .as_ref()
+                                .ok_or_else(|| "No PDF loaded".to_string())?;
+
+                            if let Some(chunk_data) = cache.chunks.get(&chunk_index) {
+                                Ok::<Vec<u8>, String>(chunk_data.clone())
+                            } else {
+                                // Extract chunk if not cached
+                                drop(cache_guard);
+                                let data = extract_chunk(chunk_index)?;
+
+                                // Cache it
+                                {
+                                    let mut cache = CHUNK_CACHE.write();
+                                    if let Some(ref mut c) = *cache {
+                                        c.chunks.insert(chunk_index, data.clone());
+                                    }
+                                }
+                                Ok(data)
+                            }
+                        }?;
+
+                        // Calculate local page number within chunk
+                        let (start_page, _) = get_chunk_page_range(chunk_index)?;
+                        let local_page = page_num - start_page + 1;
+
+                        // Render with MuPDF
+                        render_page_with_mupdf_sync(&chunk_bytes, local_page, scale)
+                    })();
+                    (page_num, result)
+                })
+                .collect()
+        })
+        .await
+        .map_err(|e| format!("Task join error: {}", e))?;
+
+    // Collect results
+    let mut result_map = HashMap::new();
+    let mut errors = Vec::new();
+
+    for (page_num, result) in results {
+        match result {
+            Ok(image_data) => {
+                result_map.insert(page_num, image_data);
+            }
+            Err(e) => {
+                errors.push(format!("Page {}: {}", page_num, e));
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        println!("[Rust] Some pages failed to render: {:?}", errors);
+    }
+
+    println!(
+        "[Rust] Rendered {} pages successfully in {:?}",
+        result_map.len(),
+        start_time.elapsed()
+    );
+
+    Ok(result_map)
+}
+
+/// Helper function to render a page synchronously (for use in parallel contexts)
+fn render_page_with_mupdf_sync(
+    pdf_bytes: &[u8],
+    page_num: u32,
+    scale: f32,
+) -> Result<String, String> {
+    // Load PDF with MuPDF
+    let doc = MupdfDocument::from_bytes(pdf_bytes, "application/pdf")
+        .map_err(|e| format!("Failed to open PDF with MuPDF: {}", e))?;
+
+    let page_count = doc
+        .page_count()
+        .map_err(|e| format!("Failed to get page count: {}", e))? as u32;
+
+    if page_num < 1 || page_num > page_count {
+        return Err(format!(
+            "Invalid page number: {} (document has {} pages)",
+            page_num, page_count
+        ));
+    }
+
+    // Load the page (MuPDF uses 0-based indexing)
+    let page = doc
+        .load_page((page_num - 1) as i32)
+        .map_err(|e| format!("Failed to load page {}: {}", page_num, e))?;
+
+    // Get page bounds
+    let bounds = page
+        .bounds()
+        .map_err(|e| format!("Failed to get page bounds: {}", e))?;
+
+    // Calculate dimensions with scale
+    let width = (bounds.x1 - bounds.x0) * scale;
+    let height = (bounds.y1 - bounds.y0) * scale;
+
+    // Create a scaling matrix
+    let matrix = Matrix::new_scale(scale, scale);
+
+    // Render to pixmap
+    let colorspace = mupdf::Colorspace::device_rgb();
+    let pixmap = page
+        .to_pixmap(&matrix, &colorspace, false, true)
+        .map_err(|e| format!("Failed to render page to pixmap: {}", e))?;
+
+    // Get pixmap dimensions and data
+    let pixmap_width = pixmap.width() as u32;
+    let pixmap_height = pixmap.height() as u32;
+    let samples = pixmap.samples();
+
+    // MuPDF pixmap data is in RGB format, convert to image crate format
+    let img: RgbImage = ImageBuffer::from_fn(pixmap_width, pixmap_height, |x, y| {
+        let offset = ((y * pixmap_width + x) * 3) as usize;
+        if offset + 2 < samples.len() {
+            Rgb([samples[offset], samples[offset + 1], samples[offset + 2]])
+        } else {
+            Rgb([255, 255, 255]) // White fallback
+        }
+    });
+
+    // Encode to PNG
+    let mut png_data = Vec::new();
+    img.write_to(
+        &mut std::io::Cursor::new(&mut png_data),
+        image::ImageFormat::Png,
+    )
+    .map_err(|e| format!("Failed to encode PNG: {}", e))?;
+
+    // Encode to base64
+    let base64_image = STANDARD.encode(&png_data);
+    Ok(base64_image)
+}
+
 /// Clear all caches
 #[tauri::command]
 fn clear_pdf_cache() {
     println!("[Rust] clear_pdf_cache called - wiping all caches");
     *PDF_CACHE.write() = None;
     *CHUNK_CACHE.write() = None;
+    *CHUNK_EXTRACTION_LOCKS.write() = HashMap::new();
 }
 
 #[tauri::command]
@@ -1149,6 +1576,10 @@ pub fn run() {
             unload_chunk,
             get_chunk_for_page,
             get_chunk_page_range,
+            // MuPDF rendering
+            render_page_mupdf,
+            render_page_from_chunk_mupdf,
+            render_pages_parallel_mupdf,
             // Legacy/search
             load_pdf_text,
             search_pdf,
