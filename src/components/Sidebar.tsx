@@ -228,7 +228,7 @@ export function Sidebar({
               <div className="relative w-12 h-16 flex-shrink-0 flex items-center justify-center bg-muted border border-border rounded">
                 {imageData ? (
                   <img
-                    src={`data:image/png;base64,${imageData}`}
+                    src={imageData}
                     alt={`Page ${pageNum}`}
                     className="max-w-full max-h-full object-contain"
                     loading="lazy"

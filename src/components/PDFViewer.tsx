@@ -145,9 +145,9 @@ export function PDFViewer({
           // Only set src if not already loaded or if it changed
           if (!alreadyLoaded) {
             console.log(
-              `[PDFViewer] Setting img.src for page ${pageNum}, data length: ${imageData.length}`,
+              `[PDFViewer] Setting img.src for page ${pageNum}, URL: ${imageData}`,
             );
-            refs.img.src = `data:image/png;base64,${imageData}`;
+            refs.img.src = imageData;
             console.log(`[PDFViewer] ✅ Page ${pageNum} loaded and displayed`);
             hasChanges = true;
           }

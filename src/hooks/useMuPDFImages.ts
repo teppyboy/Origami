@@ -8,7 +8,7 @@ interface PdfInfo {
 
 interface LoadedImage {
   pageNum: number;
-  imageData: string; // base64-encoded PNG
+  imageData: string; // blob URL
   scale: number;
 }
 
@@ -108,8 +108,8 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
       });
 
       try {
-        // Use the parallel rendering command from backend
-        const imageMap = await invoke<Record<number, string>>(
+        // Use the parallel rendering command from backend (returns binary data)
+        const imageMap = await invoke<Record<number, number[]>>(
           "render_pages_parallel_mupdf",
           {
             pageIndexes: pagesToLoad,
@@ -117,14 +117,36 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
           },
         );
 
-        // Cache all loaded images
-        for (const [pageNumStr, imageData] of Object.entries(imageMap)) {
+        console.log("[useMuPDFImages] Raw imageMap:", imageMap);
+        console.log("[useMuPDFImages] ImageMap keys:", Object.keys(imageMap));
+
+        // Cache all loaded images - convert binary to blob URLs
+        for (const [pageNumStr, imageBytes] of Object.entries(imageMap)) {
           const pageNum = parseInt(pageNumStr, 10);
           const cacheKey = getCacheKey(pageNum, scale);
 
+          console.log(
+            `[useMuPDFImages] Processing page ${pageNum}, bytes length:`,
+            imageBytes?.length,
+          );
+          console.log(
+            `[useMuPDFImages] First few bytes:`,
+            imageBytes?.slice(0, 10),
+          );
+
+          // Convert number array to Uint8Array, then to Blob, then to URL
+          const uint8Array = new Uint8Array(imageBytes);
+          const blob = new Blob([uint8Array], { type: "image/png" });
+          const blobUrl = URL.createObjectURL(blob);
+
+          console.log(
+            `[useMuPDFImages] Created blob URL for page ${pageNum}:`,
+            blobUrl,
+          );
+
           loadedImages.current.set(cacheKey, {
             pageNum,
-            imageData,
+            imageData: blobUrl,
             scale,
           });
         }
@@ -209,7 +231,11 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
       console.log(
         `[useMuPDFImages] Evicting ${toEvict.length} images from cache (current: ${currentPage}, protected: ${totalProtected}, evictable: ${evictableEntries.length}, keeping: ${availableSlots}, window: ${protectedStart}-${protectedEnd})`,
       );
-      for (const [key] of toEvict) {
+      for (const [key, img] of toEvict) {
+        // Revoke blob URL to free memory
+        if (img.imageData.startsWith("blob:")) {
+          URL.revokeObjectURL(img.imageData);
+        }
         loadedImages.current.delete(key);
       }
 
@@ -236,7 +262,12 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
       setIsLoading(true);
       setError(null);
 
-      // Clear previous state
+      // Clear previous state - revoke all blob URLs first
+      loadedImages.current.forEach((img) => {
+        if (img.imageData.startsWith("blob:")) {
+          URL.revokeObjectURL(img.imageData);
+        }
+      });
       loadedImages.current.clear();
       isLoadingPage.current.clear();
       loadingPromises.current.clear();
@@ -464,6 +495,12 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
   // Clear cache
   const clearCache = useCallback(() => {
     console.log("[useMuPDFImages] Clearing cache");
+    // Revoke all blob URLs first
+    loadedImages.current.forEach((img) => {
+      if (img.imageData.startsWith("blob:")) {
+        URL.revokeObjectURL(img.imageData);
+      }
+    });
     loadedImages.current.clear();
     isLoadingPage.current.clear();
     loadingPromises.current.clear();
@@ -480,6 +517,12 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
   // Cleanup on unmount
   useEffect(() => {
     return () => {
+      // Revoke all blob URLs before unmounting
+      loadedImages.current.forEach((img) => {
+        if (img.imageData.startsWith("blob:")) {
+          URL.revokeObjectURL(img.imageData);
+        }
+      });
       loadedImages.current.clear();
       isLoadingPage.current.clear();
       loadingPromises.current.clear();

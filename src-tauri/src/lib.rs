@@ -172,7 +172,7 @@ fn init_pdf_mupdf_from_path(file_path: String) -> Result<PdfInfo, String> {
 
 /// Render a single PDF page to PNG using MuPDF
 #[tauri::command]
-async fn render_page_mupdf(page_index: u32, scale: f32) -> Result<String, String> {
+async fn render_page_mupdf(page_index: u32, scale: f32) -> Result<Vec<u8>, String> {
     println!(
         "[Rust] render_page_mupdf called for page {}, scale {}",
         page_index, scale
@@ -251,9 +251,8 @@ async fn render_page_mupdf(page_index: u32, scale: f32) -> Result<String, String
     .await
     .map_err(|e| format!("Task join error: {}", e))??;
 
-    // Encode to base64
-    let base64_image = STANDARD.encode(&image_data);
-    Ok(base64_image)
+    // Return raw PNG bytes
+    Ok(image_data)
 }
 
 /// Render multiple PDF pages in parallel using MuPDF
@@ -261,7 +260,7 @@ async fn render_page_mupdf(page_index: u32, scale: f32) -> Result<String, String
 async fn render_pages_parallel_mupdf(
     page_indexes: Vec<u32>,
     scale: f32,
-) -> Result<HashMap<u32, String>, String> {
+) -> Result<HashMap<u32, Vec<u8>>, String> {
     println!(
         "[Rust] render_pages_parallel_mupdf called for {} pages at scale {}",
         page_indexes.len(),
@@ -297,9 +296,9 @@ async fn render_pages_parallel_mupdf(
     println!("[Rust] Rendering pages: {:?}", page_indexes);
 
     // Render pages in parallel using all available CPU cores
-    let results: Vec<(u32, Result<String, String>)> = page_indexes
+    let results: Vec<(u32, Result<Vec<u8>, String>)> = page_indexes
         .par_iter()
-        .map(|&page_index| {
+        .map(|&page_index| -> (u32, Result<Vec<u8>, String>) {
             let pdf_bytes_clone = Arc::clone(&pdf_bytes);
             let result = render_page_sync(pdf_bytes_clone, page_index, scale);
             (page_index, result)
@@ -312,8 +311,8 @@ async fn render_pages_parallel_mupdf(
 
     for (page_index, result) in results {
         match result {
-            Ok(base64_image) => {
-                image_map.insert(page_index, base64_image);
+            Ok(png_bytes) => {
+                image_map.insert(page_index, png_bytes);
             }
             Err(e) => {
                 errors.push(format!("Page {}: {}", page_index, e));
@@ -341,7 +340,7 @@ fn render_page_sync(
     pdf_bytes: Arc<Vec<u8>>,
     page_index: u32,
     scale: f32,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     // Load PDF with MuPDF (each thread loads independently)
     let doc = MupdfDocument::from_bytes(&pdf_bytes, "application/pdf")
         .map_err(|e| format!("Failed to open PDF with MuPDF: {}", e))?;
@@ -383,9 +382,8 @@ fn render_page_sync(
     )
     .map_err(|e| format!("Failed to encode PNG: {}", e))?;
 
-    // Encode to base64
-    let base64_image = STANDARD.encode(&png_data);
-    Ok(base64_image)
+    // Return raw PNG bytes
+    Ok(png_data)
 }
 
 // ============================================================================
