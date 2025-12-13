@@ -174,12 +174,10 @@ export function Sidebar({
       }
     });
 
-    if (newLoadedPages.size > 0) {
-      setLoadedThumbnails(newLoadedPages);
-      console.log(
-        `[Sidebar] Updated loaded thumbnails: ${newLoadedPages.size} pages`,
-      );
-    }
+    setLoadedThumbnails(newLoadedPages);
+    console.log(
+      `[Sidebar] Updated loaded thumbnails: ${newLoadedPages.size} pages loaded`,
+    );
   }, [pagesToRender, getPageImage, scale, totalPages, imageLoadVersion]);
 
   // Clear loaded thumbnails when scale changes
@@ -204,8 +202,8 @@ export function Sidebar({
       >
         {pagesToRender.map((pageNum) => {
           const isCurrentPage = pageNum === currentPage;
-          const isLoaded = loadedThumbnails.has(pageNum);
-          const imageData = isLoaded ? getPageImage(pageNum, scale) : null;
+          const imageData = getPageImage(pageNum, scale);
+          const isLoaded = !!imageData;
           const topOffset = (pageNum - 1) * THUMBNAIL_HEIGHT;
 
           return (

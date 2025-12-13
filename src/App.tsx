@@ -66,6 +66,8 @@ function App() {
   useEffect(() => {
     if (pdfInfo && currentPage > 0) {
       updateCurrentPage(currentPage, scale);
+      // Also preload thumbnails for sidebar at thumbnail scale (0.2)
+      updateCurrentPage(currentPage, 0.2);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentPage, scale, pdfInfo?.total_pages]);
