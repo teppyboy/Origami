@@ -7,6 +7,8 @@ import { SearchBox, SearchBoxHandle } from "./components/SearchBox";
 import { useMuPDFImages } from "./hooks/useMuPDFImages";
 import { usePageNavigation } from "./hooks/usePageNavigation";
 import { useRef } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { readFile } from "@tauri-apps/plugin-fs";
 
 function App() {
   const [file, setFile] = useState<File | null>(null);
@@ -20,6 +22,7 @@ function App() {
   const [scrollBehavior, setScrollBehavior] = useState<"smooth" | "instant">(
     "smooth",
   );
+  const [isDragging, setIsDragging] = useState(false);
   const searchBoxRef = useRef<SearchBoxHandle>(null);
   const [isDarkMode, setIsDarkMode] = useState(() => {
     // Check for saved preference or system preference
@@ -177,6 +180,74 @@ function App() {
     }
   };
 
+  // Setup Tauri drag and drop event listeners
+  useEffect(() => {
+    const appWindow = getCurrentWindow();
+    let unlisten: (() => void) | undefined;
+
+    const setupDragDrop = async () => {
+      // Listen for file drop events from Tauri
+      unlisten = await appWindow.onDragDropEvent((event) => {
+        console.log("[App] Drag drop event:", event);
+
+        if (event.payload.type === "hover") {
+          console.log("[App] File hover detected");
+          setIsDragging(true);
+        } else if (event.payload.type === "drop") {
+          console.log("[App] Files dropped:", event.payload.paths);
+          setIsDragging(false);
+
+          const paths = event.payload.paths;
+          if (paths && paths.length > 0) {
+            // Find the first PDF file
+            const pdfPath = paths.find((path) =>
+              path.toLowerCase().endsWith(".pdf"),
+            );
+
+            if (pdfPath) {
+              console.log("[App] PDF file dropped:", pdfPath);
+              // Read file using Tauri FS plugin
+              readFile(pdfPath)
+                .then((contents) => {
+                  const fileName =
+                    pdfPath.split(/[\\/]/).pop() || "document.pdf";
+                  const blob = new Blob([contents], {
+                    type: "application/pdf",
+                  });
+                  const file = new File([blob], fileName, {
+                    type: "application/pdf",
+                  });
+                  console.log("[App] File created:", file.name, file.size);
+                  setFile(file);
+                  setFilePath(pdfPath);
+                })
+                .catch((err) => {
+                  console.error("[App] Error loading dropped file:", err);
+                  alert(`Failed to load PDF file: ${err}`);
+                });
+            } else {
+              alert("Please drop a PDF file");
+            }
+          }
+        } else if (event.payload.type === "leave") {
+          console.log("[App] Drag leave");
+          setIsDragging(false);
+        } else if (event.payload.type === "cancel") {
+          console.log("[App] Drag cancelled");
+          setIsDragging(false);
+        }
+      });
+    };
+
+    setupDragDrop();
+
+    return () => {
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  }, []);
+
   // Handle navigation to search match - use instant scroll for programmatic navigation
   const handleNavigateToPage = useCallback(
     (page: number, searchPages?: number[]) => {
@@ -232,6 +303,21 @@ function App() {
 
   return (
     <div className="h-screen flex flex-col bg-background relative">
+      {/* Drag and Drop Overlay */}
+      {isDragging && (
+        <div className="absolute inset-0 z-50 bg-background/95 backdrop-blur-sm flex items-center justify-center border-4 border-dashed border-primary pointer-events-none">
+          <div className="text-center pointer-events-none">
+            <div className="text-6xl mb-4">📄</div>
+            <p className="text-2xl font-bold text-foreground mb-2">
+              Drop PDF file here
+            </p>
+            <p className="text-muted-foreground">
+              Release to open the PDF document
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Toolbar */}
       <Toolbar
         onFileSelect={handleFileSelect}
@@ -291,7 +377,7 @@ function App() {
         )}
 
         {/* PDF Viewer */}
-        {!isLoading && !error && (
+        {!isLoading && !error && pdfInfo && (
           <PDFViewer
             getPageImage={getPageImage}
             totalPages={totalPages}
@@ -302,6 +388,21 @@ function App() {
             currentSearchPage={currentSearchPage}
             imageLoadVersion={imageLoadVersion}
           />
+        )}
+
+        {/* Welcome Screen - No PDF loaded */}
+        {!isLoading && !error && !pdfInfo && (
+          <div className="flex-1 flex items-center justify-center">
+            <div className="text-center">
+              <div className="text-6xl mb-4">📄</div>
+              <p className="text-xl font-medium text-foreground mb-2">
+                No PDF loaded
+              </p>
+              <p className="text-muted-foreground mb-4">
+                Drag and drop a PDF file here, or use the Open button
+              </p>
+            </div>
+          </div>
         )}
       </div>
 

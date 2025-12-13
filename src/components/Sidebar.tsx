@@ -41,7 +41,7 @@ export function Sidebar({
       console.log(
         `[Sidebar] Using default range, containerHeight: ${containerHeight}`,
       );
-      return { start: 1, end: INITIAL_RENDER_COUNT };
+      return { start: 1, end: Math.min(totalPages, INITIAL_RENDER_COUNT) };
     }
 
     const startIndex = Math.max(

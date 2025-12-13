@@ -117,32 +117,15 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
           },
         );
 
-        console.log("[useMuPDFImages] Raw imageMap:", imageMap);
-        console.log("[useMuPDFImages] ImageMap keys:", Object.keys(imageMap));
-
         // Cache all loaded images - convert binary to blob URLs
         for (const [pageNumStr, imageBytes] of Object.entries(imageMap)) {
           const pageNum = parseInt(pageNumStr, 10);
           const cacheKey = getCacheKey(pageNum, scale);
 
-          console.log(
-            `[useMuPDFImages] Processing page ${pageNum}, bytes length:`,
-            imageBytes?.length,
-          );
-          console.log(
-            `[useMuPDFImages] First few bytes:`,
-            imageBytes?.slice(0, 10),
-          );
-
           // Convert number array to Uint8Array, then to Blob, then to URL
           const uint8Array = new Uint8Array(imageBytes);
           const blob = new Blob([uint8Array], { type: "image/png" });
           const blobUrl = URL.createObjectURL(blob);
-
-          console.log(
-            `[useMuPDFImages] Created blob URL for page ${pageNum}:`,
-            blobUrl,
-          );
 
           loadedImages.current.set(cacheKey, {
             pageNum,
