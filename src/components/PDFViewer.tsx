@@ -47,6 +47,7 @@ export function PDFViewer({
   const isScrollingToPage = useRef(false);
   const [loadedPages, setLoadedPages] = useState<Set<number>>(new Set());
   const lastScale = useRef<number>(scale);
+  const [dimensionsVersion, setDimensionsVersion] = useState(0);
 
   // Store actual page dimensions after first render for accurate placeholders
   const pageDimensions = useRef<Map<number, { width: number; height: number }>>(
@@ -329,7 +330,7 @@ export function PDFViewer({
     }
 
     return offsets;
-  }, [totalPages, scale, pageDimensions.current.size]);
+  }, [totalPages, scale, dimensionsVersion]);
 
   const totalHeight =
     pageOffsets[totalPages] + getEstimatedDimensions(totalPages).height;
@@ -412,11 +413,49 @@ export function PDFViewer({
                 onLoad={(e) => {
                   // Store actual dimensions for better virtualization
                   const img = e.currentTarget;
-                  if (img.naturalWidth && img.naturalHeight) {
-                    pageDimensions.current.set(pageNum, {
+                  if (
+                    img.naturalWidth &&
+                    img.naturalHeight &&
+                    containerRef.current
+                  ) {
+                    const oldDimensions = pageDimensions.current.get(pageNum);
+                    const newDimensions = {
                       width: img.naturalWidth / scale,
                       height: img.naturalHeight / scale,
-                    });
+                    };
+
+                    // Only update if dimensions actually changed
+                    const dimensionsChanged =
+                      !oldDimensions ||
+                      oldDimensions.width !== newDimensions.width ||
+                      oldDimensions.height !== newDimensions.height;
+
+                    if (dimensionsChanged) {
+                      // Save scroll position relative to current page before updating dimensions
+                      const container = containerRef.current;
+                      const currentPageRef = pageRefs.current.get(currentPage);
+                      const scrollOffset = currentPageRef
+                        ? container.scrollTop -
+                          (currentPageRef.container?.offsetTop || 0)
+                        : 0;
+
+                      // Update dimensions
+                      pageDimensions.current.set(pageNum, newDimensions);
+
+                      // Trigger recalculation of offsets
+                      setDimensionsVersion((v) => v + 1);
+
+                      // Restore scroll position after dimensions update
+                      requestAnimationFrame(() => {
+                        const updatedPageRef =
+                          pageRefs.current.get(currentPage);
+                        if (updatedPageRef?.container) {
+                          const newScrollTop =
+                            updatedPageRef.container.offsetTop + scrollOffset;
+                          container.scrollTop = newScrollTop;
+                        }
+                      });
+                    }
                   }
                 }}
                 style={{

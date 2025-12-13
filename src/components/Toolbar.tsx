@@ -203,7 +203,7 @@ export function Toolbar({
                   value={currentPage}
                   onChange={handlePageInputChange}
                   onBlur={handlePageInputBlur}
-                  className="w-12 h-7 text-center text-xs px-1 text-foreground"
+                  className="w-16 h-7 text-center text-xs px-1 text-foreground"
                 />
                 <span className="text-muted-foreground text-xs">
                   / {numPages}

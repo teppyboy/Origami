@@ -27,8 +27,8 @@ interface UseMuPDFImagesReturn {
   clearCache: () => void;
 }
 
-const MAX_CACHED_IMAGES = 200; // Maximum images to keep in memory (increased for better caching)
-const PRELOAD_WINDOW = 16; // Load ±16 pages around current page
+const MAX_CACHED_IMAGES = 100; // Maximum images to keep in memory (balanced for performance)
+const PRELOAD_WINDOW = 4; // Load ±4 pages around current page
 
 /**
  * Hook for managing PDF rendering using MuPDF backend
@@ -46,6 +46,7 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
   const isLoadingPage = useRef<Set<string>>(new Set());
   const loadingPromises = useRef<Map<string, Promise<string>>>(new Map());
   const abortControllerRef = useRef<AbortController | null>(null);
+  const currentPageRef = useRef<number>(1);
 
   // Helper to generate cache key
   const getCacheKey = (page: number, scale: number): string => {
@@ -131,10 +132,11 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
           `[useMuPDFImages] Loaded ${Object.keys(imageMap).length} pages in ${loadTime}s`,
         );
 
-        // Evict old images if cache is too large
-        evictOldImages(pageNumbers[0]);
+        // IMPORTANT: Evict old images BEFORE incrementing version
+        // This ensures UI doesn't see images that will immediately be evicted
+        evictOldImages(currentPageRef.current);
 
-        // Trigger re-render
+        // Trigger re-render - UI will now see stable cache state
         setImageLoadVersion((v) => {
           const newVersion = v + 1;
           console.log(
@@ -160,38 +162,57 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
   );
 
   // Evict images that are far from current page
-  const evictOldImages = (currentPage: number): void => {
-    if (loadedImages.current.size <= MAX_CACHED_IMAGES) {
-      return;
-    }
+  // Evict old images to prevent memory buildup
+  const evictOldImages = (currentPage: number) => {
+    // Define protected window around current page (don't evict these)
+    const protectedWindow = PRELOAD_WINDOW; // ±4 pages
+    const protectedStart = currentPage - protectedWindow;
+    const protectedEnd = currentPage + protectedWindow;
 
     // Sort images by distance from current page
     const entries = Array.from(loadedImages.current.entries());
-    entries.sort((a, b) => {
+
+    // Separate protected and evictable images
+    // NEVER evict the exact current page or pages within the protected window
+    const protectedEntries = entries.filter(
+      ([_, img]) =>
+        img.pageNum >= protectedStart && img.pageNum <= protectedEnd,
+    );
+    const evictableEntries = entries.filter(
+      ([_, img]) => img.pageNum < protectedStart || img.pageNum > protectedEnd,
+    );
+
+    // Calculate how many to keep and how many to evict
+    const totalProtected = protectedEntries.length;
+    const availableSlots = Math.max(0, MAX_CACHED_IMAGES - totalProtected);
+    const toEvictCount = Math.max(0, evictableEntries.length - availableSlots);
+
+    if (toEvictCount === 0 || evictableEntries.length === 0) {
+      return;
+    }
+
+    // Sort evictable by distance (farthest first)
+    evictableEntries.sort((a, b) => {
       const distA = Math.abs(a[1].pageNum - currentPage);
       const distB = Math.abs(b[1].pageNum - currentPage);
       return distB - distA; // Sort descending by distance
     });
 
-    // Keep only the closest MAX_CACHED_IMAGES
-    const toEvict = entries.slice(MAX_CACHED_IMAGES);
+    // Evict the farthest images - but double-check we're not evicting current page
+    const toEvict = evictableEntries
+      .slice(0, toEvictCount)
+      .filter(([_, img]) => img.pageNum !== currentPage);
 
     if (toEvict.length > 0) {
       console.log(
-        `[useMuPDFImages] Evicting ${toEvict.length} images from cache`,
+        `[useMuPDFImages] Evicting ${toEvict.length} images from cache (current: ${currentPage}, protected: ${totalProtected}, evictable: ${evictableEntries.length}, keeping: ${availableSlots}, window: ${protectedStart}-${protectedEnd})`,
       );
       for (const [key] of toEvict) {
         loadedImages.current.delete(key);
       }
 
-      // Increment version to notify frontend that cache has changed
-      setImageLoadVersion((v) => {
-        const newVersion = v + 1;
-        console.log(
-          `[useMuPDFImages] Cache evicted, incrementing imageLoadVersion: ${v} -> ${newVersion}`,
-        );
-        return newVersion;
-      });
+      // Don't increment version here - it's already incremented by loadPagesParallel
+      // Incrementing again causes double re-renders and thrashing
     }
   };
 
@@ -292,6 +313,13 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
         return cached.imageData;
       }
 
+      // Debug: Log cache misses for visible pages
+      if (Math.abs(page - currentPageRef.current) <= 4) {
+        console.log(
+          `[useMuPDFImages] Cache miss for page ${page} at scale ${scale} (key: ${cacheKey}, cache size: ${loadedImages.current.size})`,
+        );
+      }
+
       // Don't trigger individual loads - let parallel loading handle it
       // Individual loads conflict with batch loading and prevent imageLoadVersion updates
       return null;
@@ -307,8 +335,24 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
       }
 
       currentScale.current = scale;
+      currentPageRef.current = page;
 
-      // Define window of pages to load (current ± 16 pages)
+      // Aggressively clear far-away pages when navigating to a new location
+      const currentCachedPages = Array.from(loadedImages.current.keys()).map(
+        (key) => loadedImages.current.get(key)!.pageNum,
+      );
+      const farFromCurrent = currentCachedPages.some(
+        (p) => Math.abs(p - page) > PRELOAD_WINDOW * 2,
+      );
+
+      if (farFromCurrent && loadedImages.current.size > MAX_CACHED_IMAGES / 2) {
+        console.log(
+          `[useMuPDFImages] Large navigation detected, aggressively evicting far pages before loading`,
+        );
+        evictOldImages(page);
+      }
+
+      // Define window of pages to load (current ± 4 pages)
       const startPage = Math.max(1, page - PRELOAD_WINDOW);
       const endPage = Math.min(pdfInfo.total_pages, page + PRELOAD_WINDOW);
 
@@ -353,11 +397,11 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
           );
           loadPagesParallel([page], scale)
             .then(() => {
-              // Then load nearby pages in parallel (±16 pages)
+              // Then load nearby pages in parallel (±4 pages)
               const remainingPages = sortedPages.filter((p) => p !== page);
               if (remainingPages.length > 0) {
-                // Load closest 16 pages (±8 around current) to utilize CPU
-                const nearbyPages = remainingPages.slice(0, 16);
+                // Load closest 4 pages around current to utilize CPU
+                const nearbyPages = remainingPages.slice(0, 4);
                 console.log(
                   `[useMuPDFImages] Loading ${nearbyPages.length} nearby pages in background`,
                 );
@@ -374,7 +418,7 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
             });
         } else {
           // Current page already loaded, just load nearby pages
-          const nearbyPages = sortedPages.slice(0, 16);
+          const nearbyPages = sortedPages.slice(0, 4);
           console.log(
             `[useMuPDFImages] Loading ${nearbyPages.length} nearby pages`,
           );
