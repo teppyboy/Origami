@@ -1,8 +1,8 @@
 [package]
 name = "origami"
-version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+version = "0.1.1"
+description = "A WebView2-based PDF viewer."
+authors = ["Nguyễn Thế Hưng <contact@tretrauit.me>"]
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
