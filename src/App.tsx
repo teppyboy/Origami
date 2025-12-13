@@ -16,6 +16,7 @@ function App() {
   const [currentSearchPage, setCurrentSearchPage] = useState<number | null>(
     null,
   );
+  const [searchResultPages, setSearchResultPages] = useState<number[]>([]);
   const [scrollBehavior, setScrollBehavior] = useState<"smooth" | "instant">(
     "smooth",
   );
@@ -39,6 +40,7 @@ function App() {
     initializePDF,
     getPageImage,
     updateCurrentPage,
+    setSearchResultPages: setSearchPagesToPreload,
   } = useMuPDFImages();
 
   const { currentPage, scale, goToPage, setScale } =
@@ -72,6 +74,11 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentPage, scale, pdfInfo?.total_pages]);
 
+  // Update search result pages in the hook when they change
+  useEffect(() => {
+    setSearchPagesToPreload(searchResultPages);
+  }, [searchResultPages, setSearchPagesToPreload]);
+
   // Handle keyboard navigation
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -90,10 +97,12 @@ function App() {
         e.preventDefault();
         if (!isSearchOpen) {
           setIsSearchOpen(true);
-        } else {
-          // If already open, just focus it
-          searchBoxRef.current?.focus();
         }
+        // Always focus the search box (whether opening or already open)
+        // Use setTimeout to ensure the component has rendered if it was just opened
+        setTimeout(() => {
+          searchBoxRef.current?.focus();
+        }, 0);
         return;
       }
 
@@ -170,10 +179,14 @@ function App() {
 
   // Handle navigation to search match - use instant scroll for programmatic navigation
   const handleNavigateToPage = useCallback(
-    (page: number) => {
+    (page: number, searchPages?: number[]) => {
       console.log("[App] handleNavigateToPage called");
       console.log("[App] Target page:", page);
       console.log("[App] Current page before navigation:", currentPage);
+      if (searchPages) {
+        console.log("[App] Setting search result pages:", searchPages);
+        setSearchResultPages(searchPages);
+      }
       setScrollBehavior("instant");
       setCurrentSearchPage(page);
       goToPage(page);
@@ -208,6 +221,7 @@ function App() {
   const handleCloseSearch = useCallback(() => {
     setIsSearchOpen(false);
     setCurrentSearchPage(null);
+    setSearchResultPages([]);
   }, []);
 
   // Handle file selection with optional path for large files

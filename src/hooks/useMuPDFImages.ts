@@ -25,6 +25,7 @@ interface UseMuPDFImagesReturn {
   getPageImage: (page: number, scale: number) => string | null;
   updateCurrentPage: (page: number, scale: number) => void;
   clearCache: () => void;
+  setSearchResultPages: (pages: number[]) => void;
 }
 
 const MAX_CACHED_IMAGES = 100; // Maximum images to keep in memory (balanced for performance)
@@ -47,6 +48,7 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
   const loadingPromises = useRef<Map<string, Promise<string>>>(new Map());
   const abortControllerRef = useRef<AbortController | null>(null);
   const currentPageRef = useRef<number>(1);
+  const searchResultPagesRef = useRef<number[]>([]);
 
   // Helper to generate cache key
   const getCacheKey = (page: number, scale: number): string => {
@@ -374,7 +376,23 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
       if (pagesToLoad.length > 0) {
         // Sort pages by priority: current page first, then radiate outward
         // Example: page 480 -> [480, 479, 481, 478, 482, 477, 483, ...]
+        // Sort pages by priority:
+        // 1. Current page first
+        // 2. Search result pages (if any)
+        // 3. Pages close to current page
         const sortedPages = pagesToLoad.sort((a, b) => {
+          const isACurrent = a === page;
+          const isBCurrent = b === page;
+          if (isACurrent) return -1;
+          if (isBCurrent) return 1;
+
+          // Check if pages are in search results
+          const isASearch = searchResultPagesRef.current.includes(a);
+          const isBSearch = searchResultPagesRef.current.includes(b);
+          if (isASearch && !isBSearch) return -1;
+          if (!isASearch && isBSearch) return 1;
+
+          // Both are search results or neither - sort by distance from current
           const distA = Math.abs(a - page);
           const distB = Math.abs(b - page);
           if (distA !== distB) {
@@ -384,8 +402,12 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
           return a < page ? -1 : 1;
         });
 
+        const searchInfo =
+          searchResultPagesRef.current.length > 0
+            ? `, search pages: [${searchResultPagesRef.current.slice(0, 5).join(", ")}${searchResultPagesRef.current.length > 5 ? "..." : ""}]`
+            : "";
         console.log(
-          `[useMuPDFImages] Preloading ${sortedPages.length} pages around page ${page} (window: ${startPage}-${endPage})`,
+          `[useMuPDFImages] Preloading ${sortedPages.length} pages around page ${page} (window: ${startPage}-${endPage}${searchInfo})`,
         );
 
         // Load current page first for immediate display, then load the rest
@@ -431,18 +453,27 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
     [pdfInfo, loadPagesParallel],
   );
 
+  // Set search result pages for prioritization
+  const setSearchResultPages = useCallback((pages: number[]) => {
+    console.log(
+      `[useMuPDFImages] Setting search result pages for prioritization: ${pages.length} pages`,
+    );
+    searchResultPagesRef.current = pages;
+  }, []);
+
   // Clear cache
   const clearCache = useCallback(() => {
     console.log("[useMuPDFImages] Clearing cache");
     loadedImages.current.clear();
     isLoadingPage.current.clear();
     loadingPromises.current.clear();
+    searchResultPagesRef.current = [];
     setPdfInfo(null);
     setImageLoadVersion(0);
 
     // Clear backend cache
     invoke("clear_pdf_cache").catch((err) => {
-      console.error("[useMuPDFImages] Failed to clear backend cache:", err);
+      console.error("Failed to clear backend PDF cache:", err);
     });
   }, []);
 
@@ -465,5 +496,6 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
     getPageImage,
     updateCurrentPage,
     clearCache,
+    setSearchResultPages,
   };
 }
