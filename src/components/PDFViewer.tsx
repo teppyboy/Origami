@@ -49,6 +49,15 @@ export function PDFViewer({
   const lastScale = useRef<number>(scale);
   const [dimensionsVersion, setDimensionsVersion] = useState(0);
 
+  // Mouse drag panning state
+  const [isDragging, setIsDragging] = useState(false);
+  const dragStart = useRef<{
+    x: number;
+    y: number;
+    scrollLeft: number;
+    scrollTop: number;
+  } | null>(null);
+
   // Store actual page dimensions after first render for accurate placeholders
   const pageDimensions = useRef<Map<number, { width: number; height: number }>>(
     new Map(),
@@ -192,6 +201,50 @@ export function PDFViewer({
     getPageImage,
     loadedPages,
   ]);
+
+  // Mouse drag panning handlers
+  const handleMouseDown = (e: React.MouseEvent) => {
+    if (!containerRef.current) return;
+
+    // Only start drag on left mouse button
+    if (e.button !== 0) return;
+
+    setIsDragging(true);
+    dragStart.current = {
+      x: e.clientX,
+      y: e.clientY,
+      scrollLeft: containerRef.current.scrollLeft,
+      scrollTop: containerRef.current.scrollTop,
+    };
+
+    // Prevent text selection while dragging
+    e.preventDefault();
+  };
+
+  const handleMouseMove = (e: React.MouseEvent) => {
+    if (!isDragging || !dragStart.current || !containerRef.current) return;
+
+    e.preventDefault();
+
+    const deltaX = e.clientX - dragStart.current.x;
+    const deltaY = e.clientY - dragStart.current.y;
+
+    containerRef.current.scrollLeft = dragStart.current.scrollLeft - deltaX;
+    containerRef.current.scrollTop = dragStart.current.scrollTop - deltaY;
+  };
+
+  const handleMouseUp = () => {
+    setIsDragging(false);
+    dragStart.current = null;
+  };
+
+  const handleMouseLeave = () => {
+    // Stop dragging when mouse leaves the container
+    if (isDragging) {
+      setIsDragging(false);
+      dragStart.current = null;
+    }
+  };
 
   // Scroll to current page
   useEffect(() => {
@@ -351,7 +404,15 @@ export function PDFViewer({
     <div
       ref={containerRef}
       className="flex-1 overflow-auto bg-muted/30"
-      style={{ position: "relative" }}
+      style={{
+        position: "relative",
+        cursor: isDragging ? "grabbing" : "grab",
+        userSelect: isDragging ? "none" : "auto",
+      }}
+      onMouseDown={handleMouseDown}
+      onMouseMove={handleMouseMove}
+      onMouseUp={handleMouseUp}
+      onMouseLeave={handleMouseLeave}
     >
       <div
         className="relative mx-auto"
@@ -409,7 +470,8 @@ export function PDFViewer({
                   pageRefs.current.set(pageNum, current);
                 }}
                 alt={`Page ${pageNum}`}
-                className="w-full h-full object-contain"
+                className="w-full h-full object-contain pointer-events-none"
+                draggable={false}
                 onLoad={(e) => {
                   // Store actual dimensions for better virtualization
                   const img = e.currentTarget;
