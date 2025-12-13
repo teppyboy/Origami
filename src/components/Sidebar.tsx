@@ -32,9 +32,7 @@ export function Sidebar({
   const containerRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const thumbnailRefs = useRef<Map<number, HTMLDivElement>>(new Map());
-  const [loadedThumbnails, setLoadedThumbnails] = useState<Set<number>>(
-    new Set(),
-  );
+  const [_, setLoadedThumbnails] = useState<Set<number>>(new Set());
   const [containerHeight, setContainerHeight] = useState(0);
 
   // Calculate which thumbnails should be visible based on scroll position
@@ -203,7 +201,6 @@ export function Sidebar({
         {pagesToRender.map((pageNum) => {
           const isCurrentPage = pageNum === currentPage;
           const imageData = getPageImage(pageNum, scale);
-          const isLoaded = !!imageData;
           const topOffset = (pageNum - 1) * THUMBNAIL_HEIGHT;
 
           return (

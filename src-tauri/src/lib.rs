@@ -2,7 +2,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use memchr::memmem;
 use once_cell::sync::Lazy;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use pdf_extract::{output_doc_page, Document, PlainTextOutput};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -424,7 +424,22 @@ fn extract_text_with_pdftotext(pdf_bytes: &[u8]) -> Result<HashMap<u32, String>,
 
     std::fs::write(&temp_pdf, pdf_bytes).map_err(|e| format!("Failed to write temp PDF: {}", e))?;
 
-    // Run pdftotext
+    // Run pdftotext with hidden console window on Windows
+    #[cfg(target_os = "windows")]
+    let output = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        Command::new(&pdftotext_path)
+            .arg("-layout")
+            .arg(&temp_pdf)
+            .arg(&temp_txt)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to run pdftotext: {}", e))?
+    };
+
+    #[cfg(not(target_os = "windows"))]
     let output = Command::new(&pdftotext_path)
         .arg("-layout")
         .arg(&temp_pdf)
