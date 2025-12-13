@@ -2,11 +2,8 @@
 import { useState, useCallback, useRef, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-interface ChunkInfo {
+interface PdfInfo {
   total_pages: number;
-  num_chunks: number;
-  chunk_size: number;
-  preload_threshold: number;
 }
 
 interface LoadedImage {
@@ -19,7 +16,7 @@ interface UseMuPDFImagesReturn {
   // State
   isLoading: boolean;
   error: string | null;
-  chunkInfo: ChunkInfo | null;
+  pdfInfo: PdfInfo | null;
   totalPages: number;
   imageLoadVersion: number;
 
@@ -30,15 +27,17 @@ interface UseMuPDFImagesReturn {
   clearCache: () => void;
 }
 
-const MAX_CACHED_IMAGES = 50; // Maximum images to keep in memory
+const MAX_CACHED_IMAGES = 200; // Maximum images to keep in memory (increased for better caching)
+const PRELOAD_WINDOW = 16; // Load ±16 pages around current page
 
 /**
- * Hook for managing PDF rendering using MuPDF backend with multithreaded image loading
+ * Hook for managing PDF rendering using MuPDF backend
+ * Loads entire PDF into MuPDF and renders pages on-demand
  */
 export function useMuPDFImages(): UseMuPDFImagesReturn {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [chunkInfo, setChunkInfo] = useState<ChunkInfo | null>(null);
+  const [pdfInfo, setPdfInfo] = useState<PdfInfo | null>(null);
   const [imageLoadVersion, setImageLoadVersion] = useState(0);
 
   // Cache for loaded images
@@ -46,24 +45,11 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
   const currentScale = useRef<number>(1.5);
   const isLoadingPage = useRef<Set<string>>(new Set());
   const loadingPromises = useRef<Map<string, Promise<string>>>(new Map());
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   // Helper to generate cache key
   const getCacheKey = (page: number, scale: number): string => {
     return `${page}_${scale.toFixed(2)}`;
-  };
-
-  // Helper to get chunk for page
-  const getChunkForPage = (page: number): number => {
-    if (!chunkInfo || page === 0) return 0;
-    return Math.floor((page - 1) / chunkInfo.chunk_size);
-  };
-
-  // Helper to get local page number within chunk
-  const getLocalPageNumber = (globalPage: number): number => {
-    if (!chunkInfo) return globalPage;
-    const chunkIndex = getChunkForPage(globalPage);
-    const chunkStart = chunkIndex * chunkInfo.chunk_size + 1;
-    return globalPage - chunkStart + 1;
   };
 
   // Convert file to base64
@@ -79,78 +65,6 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
       reader.readAsDataURL(file);
     });
   };
-
-  // Load a single page image
-  const loadPageImage = useCallback(
-    async (pageNum: number, scale: number): Promise<string> => {
-      const cacheKey = getCacheKey(pageNum, scale);
-
-      // Check if already loaded
-      const cached = loadedImages.current.get(cacheKey);
-      if (cached) {
-        return cached.imageData;
-      }
-
-      // Check if already loading
-      if (loadingPromises.current.has(cacheKey)) {
-        return loadingPromises.current.get(cacheKey)!;
-      }
-
-      // Mark as loading
-      isLoadingPage.current.add(cacheKey);
-
-      // Create loading promise
-      const loadPromise = (async () => {
-        try {
-          const chunkIndex = getChunkForPage(pageNum);
-          const localPage = getLocalPageNumber(pageNum);
-
-          console.log(
-            `[useMuPDFImages] Loading page ${pageNum} (chunk ${chunkIndex}, local ${localPage}) at scale ${scale}`,
-          );
-
-          // Render page using MuPDF backend
-          const renderArgs = {
-            chunkIndex: chunkIndex,
-            localPage: localPage,
-            scale,
-          };
-          console.log(
-            `[useMuPDFImages] Calling render_page_from_chunk_mupdf with:`,
-            JSON.stringify(renderArgs),
-          );
-          const imageData = await invoke<string>(
-            "render_page_from_chunk_mupdf",
-            renderArgs,
-          );
-
-          // Cache the image
-          loadedImages.current.set(cacheKey, {
-            pageNum,
-            imageData,
-            scale,
-          });
-
-          console.log(`[useMuPDFImages] Page ${pageNum} loaded successfully`);
-
-          return imageData;
-        } catch (err) {
-          console.error(
-            `[useMuPDFImages] Failed to load page ${pageNum}:`,
-            err,
-          );
-          throw err;
-        } finally {
-          isLoadingPage.current.delete(cacheKey);
-          loadingPromises.current.delete(cacheKey);
-        }
-      })();
-
-      loadingPromises.current.set(cacheKey, loadPromise);
-      return loadPromise;
-    },
-    [chunkInfo],
-  );
 
   // Load multiple pages in parallel
   const loadPagesParallel = useCallback(
@@ -184,19 +98,20 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
         pagesToLoad,
       );
 
+      // Mark pages as loading
+      pagesToLoad.forEach((pageNum) => {
+        const cacheKey = getCacheKey(pageNum, scale);
+        isLoadingPage.current.add(cacheKey);
+      });
+
       try {
         // Use the parallel rendering command from backend
-        const parallelArgs = {
-          pageNumbers: pagesToLoad,
-          scale,
-        };
-        console.log(
-          "[useMuPDFImages] Calling render_pages_parallel_mupdf with:",
-          JSON.stringify(parallelArgs),
-        );
         const imageMap = await invoke<Record<number, string>>(
           "render_pages_parallel_mupdf",
-          parallelArgs,
+          {
+            pageIndexes: pagesToLoad,
+            scale,
+          },
         );
 
         // Cache all loaded images
@@ -220,16 +135,28 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
         evictOldImages(pageNumbers[0]);
 
         // Trigger re-render
-        setImageLoadVersion((v) => v + 1);
+        setImageLoadVersion((v) => {
+          const newVersion = v + 1;
+          console.log(
+            `[useMuPDFImages] ✅ Incrementing imageLoadVersion: ${v} -> ${newVersion}`,
+          );
+          return newVersion;
+        });
       } catch (err) {
         console.error(
           "[useMuPDFImages] Failed to load pages in parallel:",
           err,
         );
         throw err;
+      } finally {
+        // Clear loading flags
+        pagesToLoad.forEach((pageNum) => {
+          const cacheKey = getCacheKey(pageNum, scale);
+          isLoadingPage.current.delete(cacheKey);
+        });
       }
     },
-    [chunkInfo],
+    [pdfInfo],
   );
 
   // Evict images that are far from current page
@@ -256,6 +183,15 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
       for (const [key] of toEvict) {
         loadedImages.current.delete(key);
       }
+
+      // Increment version to notify frontend that cache has changed
+      setImageLoadVersion((v) => {
+        const newVersion = v + 1;
+        console.log(
+          `[useMuPDFImages] Cache evicted, incrementing imageLoadVersion: ${v} -> ${newVersion}`,
+        );
+        return newVersion;
+      });
     }
   };
 
@@ -283,61 +219,32 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
       loadingPromises.current.clear();
 
       try {
-        let info: ChunkInfo;
+        let info: PdfInfo;
 
         // Use file path if available (more efficient - avoids base64 encoding)
         if (filePath) {
           console.log("[useMuPDFImages] Using file path for direct loading");
-          const args = {
+          info = await invoke<PdfInfo>("init_pdf_mupdf_from_path", {
             filePath: filePath,
-          };
-          console.log("[useMuPDFImages] ===== INVOKE ARGUMENTS DEBUG =====");
-          console.log("[useMuPDFImages] Command: init_pdf_from_path");
-          console.log("[useMuPDFImages] Arguments object:", args);
-          console.log("[useMuPDFImages] Arguments JSON:", JSON.stringify(args));
-          console.log(
-            "[useMuPDFImages] Key 'filePath' exists:",
-            "filePath" in args,
-          );
-          console.log("[useMuPDFImages] Value of filePath:", args.filePath);
-          console.log("[useMuPDFImages] ===================================");
-          info = await invoke<ChunkInfo>("init_pdf_from_path", args);
+          });
         } else {
           // Convert to base64 when no path is available (e.g., drag-drop, HTML input)
           console.log("[useMuPDFImages] Using base64 (no file path available)");
           const base64 = await fileToBase64(file);
-          const base64Args = {
+          info = await invoke<PdfInfo>("init_pdf_mupdf", {
             pdfBase64: base64,
-          };
-          console.log("[useMuPDFImages] ===== INVOKE ARGUMENTS DEBUG =====");
-          console.log("[useMuPDFImages] Command: init_pdf_chunks");
-          console.log(
-            "[useMuPDFImages] Key 'pdfBase64' exists:",
-            "pdfBase64" in base64Args,
-          );
-          console.log("[useMuPDFImages] Base64 length:", base64.length);
-          console.log("[useMuPDFImages] ===================================");
-          info = await invoke<ChunkInfo>("init_pdf_chunks", base64Args);
+          });
         }
 
-        // Validate that we received valid chunk info
-        if (
-          !info ||
-          typeof info.total_pages !== "number" ||
-          typeof info.num_chunks !== "number"
-        ) {
-          throw new Error(
-            `Invalid chunk info received: ${JSON.stringify(info)}`,
-          );
+        // Validate that we received valid PDF info
+        if (!info || typeof info.total_pages !== "number") {
+          throw new Error(`Invalid PDF info received: ${JSON.stringify(info)}`);
         }
 
-        setChunkInfo(info);
+        setPdfInfo(info);
 
         console.log(
-          `[useMuPDFImages] ✅ PDF initialized successfully: ${info.total_pages} pages, ${info.num_chunks} chunks`,
-        );
-        console.log(
-          `[useMuPDFImages] Chunk size: ${info.chunk_size}, Preload threshold: ${info.preload_threshold}`,
+          `[useMuPDFImages] ✅ PDF initialized successfully: ${info.total_pages} pages`,
         );
 
         // Preload first few pages
@@ -374,7 +281,7 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
   const getPageImage = useCallback(
     (page: number, scale: number): string | null => {
       // Guard: Don't attempt to load if no PDF is initialized
-      if (!chunkInfo) {
+      if (!pdfInfo) {
         return null;
       }
 
@@ -385,31 +292,32 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
         return cached.imageData;
       }
 
-      // If not loaded, trigger load (non-blocking)
-      if (!isLoadingPage.current.has(cacheKey)) {
-        loadPageImage(page, scale).catch((err) => {
-          console.error(`[useMuPDFImages] Failed to load page ${page}:`, err);
-        });
-      }
-
+      // Don't trigger individual loads - let parallel loading handle it
+      // Individual loads conflict with batch loading and prevent imageLoadVersion updates
       return null;
     },
-    [loadPageImage, chunkInfo],
+    [pdfInfo],
   );
 
   // Update current page and preload surrounding pages
   const updateCurrentPage = useCallback(
     (page: number, scale: number): void => {
-      if (!chunkInfo || page < 1 || page > chunkInfo.total_pages) {
+      if (!pdfInfo || page < 1 || page > pdfInfo.total_pages) {
         return;
       }
 
       currentScale.current = scale;
 
-      // Define window of pages to load
-      const LOAD_WINDOW = 10; // Load 10 pages before and after
-      const startPage = Math.max(1, page - LOAD_WINDOW);
-      const endPage = Math.min(chunkInfo.total_pages, page + LOAD_WINDOW);
+      // Define window of pages to load (current ± 16 pages)
+      const startPage = Math.max(1, page - PRELOAD_WINDOW);
+      const endPage = Math.min(pdfInfo.total_pages, page + PRELOAD_WINDOW);
+
+      // Cancel any ongoing background loads
+      if (abortControllerRef.current) {
+        console.log("[useMuPDFImages] Canceling previous background load");
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+      }
 
       const pagesToLoad: number[] = [];
       for (let i = startPage; i <= endPage; i++) {
@@ -420,15 +328,63 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
       }
 
       if (pagesToLoad.length > 0) {
-        console.log(
-          `[useMuPDFImages] Preloading ${pagesToLoad.length} pages around page ${page}`,
-        );
-        loadPagesParallel(pagesToLoad, scale).catch((err) => {
-          console.error("[useMuPDFImages] Failed to preload pages:", err);
+        // Sort pages by priority: current page first, then radiate outward
+        // Example: page 480 -> [480, 479, 481, 478, 482, 477, 483, ...]
+        const sortedPages = pagesToLoad.sort((a, b) => {
+          const distA = Math.abs(a - page);
+          const distB = Math.abs(b - page);
+          if (distA !== distB) {
+            return distA - distB; // Closer pages first
+          }
+          // For same distance, prefer page before current page
+          return a < page ? -1 : 1;
         });
+
+        console.log(
+          `[useMuPDFImages] Preloading ${sortedPages.length} pages around page ${page} (window: ${startPage}-${endPage})`,
+        );
+
+        // Load current page first for immediate display, then load the rest
+        const currentPageInList = sortedPages.includes(page);
+        if (currentPageInList) {
+          // Load current page first
+          console.log(
+            `[useMuPDFImages] Loading current page ${page} first for immediate display`,
+          );
+          loadPagesParallel([page], scale)
+            .then(() => {
+              // Then load nearby pages in parallel (±16 pages)
+              const remainingPages = sortedPages.filter((p) => p !== page);
+              if (remainingPages.length > 0) {
+                // Load closest 16 pages (±8 around current) to utilize CPU
+                const nearbyPages = remainingPages.slice(0, 16);
+                console.log(
+                  `[useMuPDFImages] Loading ${nearbyPages.length} nearby pages in background`,
+                );
+
+                // Create new abort controller for background load
+                abortControllerRef.current = new AbortController();
+                return loadPagesParallel(nearbyPages, scale);
+              }
+            })
+            .catch((err) => {
+              if (err.name !== "AbortError") {
+                console.error("[useMuPDFImages] Failed to preload pages:", err);
+              }
+            });
+        } else {
+          // Current page already loaded, just load nearby pages
+          const nearbyPages = sortedPages.slice(0, 16);
+          console.log(
+            `[useMuPDFImages] Loading ${nearbyPages.length} nearby pages`,
+          );
+          loadPagesParallel(nearbyPages, scale).catch((err) => {
+            console.error("[useMuPDFImages] Failed to preload pages:", err);
+          });
+        }
       }
     },
-    [chunkInfo, loadPagesParallel],
+    [pdfInfo, loadPagesParallel],
   );
 
   // Clear cache
@@ -437,7 +393,7 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
     loadedImages.current.clear();
     isLoadingPage.current.clear();
     loadingPromises.current.clear();
-    setChunkInfo(null);
+    setPdfInfo(null);
     setImageLoadVersion(0);
 
     // Clear backend cache
@@ -458,8 +414,8 @@ export function useMuPDFImages(): UseMuPDFImagesReturn {
   return {
     isLoading,
     error,
-    chunkInfo,
-    totalPages: chunkInfo?.total_pages || 0,
+    pdfInfo,
+    totalPages: pdfInfo?.total_pages || 0,
     imageLoadVersion,
     initializePDF,
     getPageImage,

@@ -33,7 +33,7 @@ function App() {
   const {
     isLoading,
     error,
-    chunkInfo,
+    pdfInfo,
     totalPages,
     imageLoadVersion,
     initializePDF,
@@ -64,11 +64,11 @@ function App() {
 
   // Update current page for preloading
   useEffect(() => {
-    if (chunkInfo && currentPage > 0) {
+    if (pdfInfo && currentPage > 0) {
       updateCurrentPage(currentPage, scale);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentPage, scale, chunkInfo?.totalPages]);
+  }, [currentPage, scale, pdfInfo?.total_pages]);
 
   // Handle keyboard navigation
   useEffect(() => {
@@ -105,7 +105,7 @@ function App() {
       // Don't handle navigation keys when search is open
       if (isSearchOpen) return;
 
-      if (!chunkInfo) return;
+      if (!pdfInfo) return;
 
       switch (e.key) {
         case "ArrowLeft":
@@ -148,7 +148,7 @@ function App() {
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [
-    chunkInfo,
+    pdfInfo,
     currentPage,
     totalPages,
     scale,
@@ -238,7 +238,7 @@ function App() {
         isOpen={isSearchOpen}
         onClose={handleCloseSearch}
         onNavigateToPage={handleNavigateToPage}
-        pdfLoaded={!!chunkInfo}
+        pdfLoaded={!!pdfInfo}
       />
 
       {/* Main Content Area */}
@@ -251,6 +251,7 @@ function App() {
           onPageSelect={handleSidebarPageSelect}
           isOpen={isSidebarOpen}
           scale={0.2}
+          imageLoadVersion={imageLoadVersion}
         />
 
         {/* Loading State */}
@@ -289,7 +290,7 @@ function App() {
       </div>
 
       {/* Status Bar */}
-      {chunkInfo && totalPages > 0 && (
+      {pdfInfo && totalPages > 0 && (
         <div className="bg-muted/50 border-t border-border px-3 py-1 flex items-center justify-between text-xs text-muted-foreground">
           <span>
             Page {currentPage} of {totalPages}

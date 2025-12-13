@@ -1,4 +1,4 @@
-import { useEffect, useRef, useCallback, useMemo } from "react";
+import { useEffect, useRef, useMemo, useState } from "react";
 import { cn } from "@/lib/utils";
 
 // Number of pages to load in the viewport window (total pages = VIEWPORT_WINDOW * 2 + 1)
@@ -45,7 +45,7 @@ export function PDFViewer({
   const containerRef = useRef<HTMLDivElement>(null);
   const pageRefs = useRef<Map<number, PageRefs>>(new Map());
   const isScrollingToPage = useRef(false);
-  const loadedPages = useRef<Set<number>>(new Set());
+  const [loadedPages, setLoadedPages] = useState<Set<number>>(new Set());
   const lastScale = useRef<number>(scale);
 
   // Store actual page dimensions after first render for accurate placeholders
@@ -98,40 +98,9 @@ export function PDFViewer({
     return pages;
   }, [currentPage, totalPages, currentSearchPage]);
 
-  // Load page image
-  const loadPageImage = useCallback(
-    (pageNum: number): boolean => {
-      const imageData = getPageImage(pageNum, scale);
-      if (!imageData) {
-        return false;
-      }
-
-      const refs = pageRefs.current.get(pageNum);
-      if (!refs?.img) {
-        return false;
-      }
-
-      // Skip if already loaded at this scale
-      if (loadedPages.current.has(pageNum)) {
-        return true;
-      }
-
-      try {
-        // Set image source (base64-encoded PNG)
-        refs.img.src = `data:image/png;base64,${imageData}`;
-        loadedPages.current.add(pageNum);
-        return true;
-      } catch (error) {
-        console.error(`Error loading page ${pageNum}:`, error);
-        return false;
-      }
-    },
-    [getPageImage, scale],
-  );
-
   // Reset loaded pages when totalPages changes (new document)
   useEffect(() => {
-    loadedPages.current.clear();
+    setLoadedPages(new Set());
     pageDimensions.current.clear();
   }, [totalPages]);
 
@@ -140,30 +109,78 @@ export function PDFViewer({
     if (totalPages === 0) return;
 
     console.log(
-      `[PDFViewer] Render effect running: currentPage=${currentPage}, imageLoadVersion=${imageLoadVersion}, pagesToRender.size=${pagesToRender.size}`,
+      `[PDFViewer] Render effect running: currentPage=${currentPage}, imageLoadVersion=${imageLoadVersion}, pagesToRender.size=${pagesToRender.size}, loadedPages.size=${loadedPages.size}`,
     );
 
     // If scale changed, clear loaded pages to force re-render
     if (lastScale.current !== scale) {
-      loadedPages.current.clear();
+      setLoadedPages(new Set());
       lastScale.current = scale;
       console.log("[PDFViewer] Scale changed, clearing loaded pages");
     }
 
-    // Load images for all pages in render window
-    const pagesToAttempt = Array.from(pagesToRender).filter(
-      (page) => !loadedPages.current.has(page),
+    // Check all pages in render window and update loaded state
+    const newLoadedPages = new Set<number>();
+    let hasChanges = false;
+    const pagesToCheck = Array.from(pagesToRender);
+
+    console.log(
+      `[PDFViewer] Checking ${pagesToCheck.length} pages for images. First page: ${pagesToCheck[0]}, includes currentPage ${currentPage}: ${pagesToCheck.includes(currentPage)}`,
     );
 
-    if (pagesToAttempt.length > 0) {
+    for (const pageNum of pagesToCheck) {
+      const alreadyLoaded = loadedPages.has(pageNum);
+      const imageData = getPageImage(pageNum, scale);
+      const refs = pageRefs.current.get(pageNum);
+
       console.log(
-        `[PDFViewer] Pages to attempt loading: ${pagesToAttempt.length} pages, first few: ${pagesToAttempt.slice(0, 5).join(", ")}`,
+        `[PDFViewer] Page ${pageNum}: alreadyLoaded=${alreadyLoaded}, hasImageData=${!!imageData}, hasImgRef=${!!refs?.img}`,
       );
+
+      // If image data is available, mark as loaded and set src
+
+      if (imageData && refs?.img) {
+        try {
+          // Only set src if not already loaded or if it changed
+          if (!alreadyLoaded) {
+            console.log(
+              `[PDFViewer] Setting img.src for page ${pageNum}, data length: ${imageData.length}`,
+            );
+            refs.img.src = `data:image/png;base64,${imageData}`;
+            console.log(`[PDFViewer] ✅ Page ${pageNum} loaded and displayed`);
+            hasChanges = true;
+          }
+          newLoadedPages.add(pageNum);
+        } catch (error) {
+          console.error(`[PDFViewer] ❌ Error loading page ${pageNum}:`, error);
+        }
+      } else {
+        // Image data not available - if it was previously loaded, it's been evicted
+        if (alreadyLoaded) {
+          console.log(
+            `[PDFViewer] Page ${pageNum} - was loaded but now evicted from cache`,
+          );
+          hasChanges = true;
+        } else if (!imageData) {
+          console.log(
+            `[PDFViewer] Page ${pageNum} - no image data available yet`,
+          );
+        } else if (!refs?.img) {
+          console.log(`[PDFViewer] Page ${pageNum} - no img ref available yet`);
+        }
+      }
     }
 
-    // Try to load all pages
-    for (const pageNum of pagesToAttempt) {
-      loadPageImage(pageNum);
+    console.log(
+      `[PDFViewer] Update complete: hasChanges=${hasChanges}, newLoadedPages.size=${newLoadedPages.size}, oldLoadedPages.size=${loadedPages.size}`,
+    );
+
+    // Update state if there are any changes (new pages loaded or pages evicted)
+    if (hasChanges || newLoadedPages.size !== loadedPages.size) {
+      console.log(
+        `[PDFViewer] Updating loadedPages state from ${loadedPages.size} to ${newLoadedPages.size}`,
+      );
+      setLoadedPages(newLoadedPages);
     }
   }, [
     currentPage,
@@ -171,7 +188,8 @@ export function PDFViewer({
     scale,
     totalPages,
     imageLoadVersion,
-    loadPageImage,
+    getPageImage,
+    loadedPages,
   ]);
 
   // Scroll to current page
@@ -402,11 +420,11 @@ export function PDFViewer({
                   }
                 }}
                 style={{
-                  display: loadedPages.current.has(pageNum) ? "block" : "none",
+                  display: loadedPages.has(pageNum) ? "block" : "none",
                 }}
               />
 
-              {!loadedPages.current.has(pageNum) && (
+              {!loadedPages.has(pageNum) && (
                 <div className="absolute inset-0 flex items-center justify-center bg-muted/10">
                   <div className="text-center">
                     <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary mx-auto"></div>

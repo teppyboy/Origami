@@ -1,12 +1,3 @@
-import type { PDFiumDocument } from '@/lib/pdfium';
-
-export interface PDFDocumentState {
-  document: PDFiumDocument | null;
-  numPages: number;
-  isLoading: boolean;
-  error: string | null;
-}
-
 export interface PageNavigationState {
   currentPage: number;
   scale: number;

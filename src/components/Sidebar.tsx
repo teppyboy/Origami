@@ -3,10 +3,12 @@ import { cn } from "@/lib/utils";
 
 // Number of pages to preload around current page
 const PRELOAD_RANGE = 10;
-// Estimated thumbnail height including padding
-const THUMBNAIL_HEIGHT = 120;
+// Estimated thumbnail height including padding (matches actual rendered height)
+const THUMBNAIL_HEIGHT = 88; // 64px image + 8px py-2 padding + 16px gap for borders
 // Virtualization buffer
-const VIRTUAL_BUFFER = 5;
+const VIRTUAL_BUFFER = 10;
+// How many thumbnails to render initially and per scroll
+const INITIAL_RENDER_COUNT = 50;
 
 interface SidebarProps {
   totalPages: number;
@@ -15,6 +17,7 @@ interface SidebarProps {
   onPageSelect: (page: number) => void;
   isOpen: boolean;
   scale?: number; // Scale for thumbnails
+  imageLoadVersion?: number; // Version counter that increments when new images are loaded
 }
 
 export function Sidebar({
@@ -24,17 +27,25 @@ export function Sidebar({
   onPageSelect,
   isOpen,
   scale = 0.2,
+  imageLoadVersion = 0,
 }: SidebarProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const thumbnailRefs = useRef<Map<number, HTMLDivElement>>(new Map());
-  const loadedThumbnails = useRef<Set<number>>(new Set());
+  const [loadedThumbnails, setLoadedThumbnails] = useState<Set<number>>(
+    new Set(),
+  );
+  const [containerHeight, setContainerHeight] = useState(0);
 
   // Calculate which thumbnails should be visible based on scroll position
   const visibleRange = useMemo(() => {
-    if (!containerRef.current) return { start: 1, end: 10 };
+    if (!containerHeight || containerHeight === 0) {
+      console.log(
+        `[Sidebar] Using default range, containerHeight: ${containerHeight}`,
+      );
+      return { start: 1, end: INITIAL_RENDER_COUNT };
+    }
 
-    const containerHeight = containerRef.current.clientHeight;
     const startIndex = Math.max(
       1,
       Math.floor(scrollTop / THUMBNAIL_HEIGHT) - VIRTUAL_BUFFER,
@@ -45,8 +56,12 @@ export function Sidebar({
         VIRTUAL_BUFFER,
     );
 
+    console.log(
+      `[Sidebar] visibleRange calculated: start=${startIndex}, end=${endIndex}, scrollTop=${scrollTop}, containerHeight=${containerHeight}`,
+    );
+
     return { start: startIndex, end: endIndex };
-  }, [scrollTop, totalPages]);
+  }, [scrollTop, totalPages, containerHeight]);
 
   // Pages to render (visible + preload around current page)
   const pagesToRender = useMemo(() => {
@@ -64,22 +79,63 @@ export function Sidebar({
       pages.add(i);
     }
 
-    return Array.from(pages).sort((a, b) => a - b);
+    const sorted = Array.from(pages).sort((a, b) => a - b);
+    if (sorted.length > 0) {
+      console.log(
+        `[Sidebar] pagesToRender: ${sorted.length} pages (${sorted[0]}-${sorted[sorted.length - 1]}), currentPage=${currentPage}`,
+      );
+    }
+    return sorted;
   }, [visibleRange, currentPage, totalPages]);
 
   // Handle scroll events
   const handleScroll = useCallback(() => {
     if (containerRef.current) {
-      setScrollTop(containerRef.current.scrollTop);
+      const newScrollTop = containerRef.current.scrollTop;
+      console.log(`[Sidebar] Scroll event: scrollTop=${newScrollTop}`);
+      setScrollTop(newScrollTop);
     }
   }, []);
 
   useEffect(() => {
     const container = containerRef.current;
-    if (!container) return;
+    if (!container) {
+      console.log("[Sidebar] Container ref not available");
+      return;
+    }
+
+    // Use requestAnimationFrame to ensure DOM is ready
+    const updateHeight = () => {
+      const height = container.clientHeight;
+      console.log(`[Sidebar] Container height measured: ${height}`);
+      if (height > 0) {
+        setContainerHeight(height);
+      }
+    };
+
+    // Try immediately
+    updateHeight();
+
+    // Try again after a short delay if height is 0
+    const timeoutId = setTimeout(updateHeight, 100);
 
     container.addEventListener("scroll", handleScroll);
-    return () => container.removeEventListener("scroll", handleScroll);
+
+    // Update container height on resize
+    const resizeObserver = new ResizeObserver(() => {
+      const height = container.clientHeight;
+      console.log(`[Sidebar] Container resized: ${height}`);
+      if (height > 0) {
+        setContainerHeight(height);
+      }
+    });
+    resizeObserver.observe(container);
+
+    return () => {
+      clearTimeout(timeoutId);
+      container.removeEventListener("scroll", handleScroll);
+      resizeObserver.disconnect();
+    };
   }, [handleScroll]);
 
   // Scroll to current page thumbnail
@@ -101,37 +157,34 @@ export function Sidebar({
     }
   }, [currentPage, isOpen]);
 
-  // Load thumbnail image
-  const loadThumbnail = useCallback(
-    (pageNum: number) => {
-      if (loadedThumbnails.current.has(pageNum)) {
-        return true;
-      }
-
-      const imageData = getPageImage(pageNum, scale);
-      if (imageData) {
-        loadedThumbnails.current.add(pageNum);
-        return true;
-      }
-
-      return false;
-    },
-    [getPageImage, scale],
-  );
-
-  // Load thumbnails for visible pages
+  // Update loaded thumbnails when images become available
   useEffect(() => {
     // Don't try to load thumbnails if no PDF is loaded
     if (totalPages === 0) return;
 
+    console.log(
+      `[Sidebar] Checking for loaded thumbnails (imageLoadVersion: ${imageLoadVersion})`,
+    );
+
+    const newLoadedPages = new Set<number>();
     pagesToRender.forEach((pageNum) => {
-      loadThumbnail(pageNum);
+      const imageData = getPageImage(pageNum, scale);
+      if (imageData) {
+        newLoadedPages.add(pageNum);
+      }
     });
-  }, [pagesToRender, loadThumbnail, totalPages]);
+
+    if (newLoadedPages.size > 0) {
+      setLoadedThumbnails(newLoadedPages);
+      console.log(
+        `[Sidebar] Updated loaded thumbnails: ${newLoadedPages.size} pages`,
+      );
+    }
+  }, [pagesToRender, getPageImage, scale, totalPages, imageLoadVersion]);
 
   // Clear loaded thumbnails when scale changes
   useEffect(() => {
-    loadedThumbnails.current.clear();
+    setLoadedThumbnails(new Set());
   }, [scale]);
 
   if (!isOpen) return null;
@@ -142,31 +195,18 @@ export function Sidebar({
   return (
     <div
       ref={containerRef}
-      className="w-48 border-r border-border bg-muted/30 overflow-y-auto"
+      className="w-56 border-r border-border bg-background overflow-y-auto"
       style={{ maxHeight: "100%" }}
     >
       <div
-        className="flex flex-col gap-2 p-2"
+        className="relative"
         style={{ height: `${totalPages * THUMBNAIL_HEIGHT}px` }}
       >
-        {Array.from({ length: totalPages }, (_, i) => i + 1).map((pageNum) => {
-          const shouldRender = pagesToRender.includes(pageNum);
+        {pagesToRender.map((pageNum) => {
           const isCurrentPage = pageNum === currentPage;
-          const isLoaded = loadedThumbnails.current.has(pageNum);
+          const isLoaded = loadedThumbnails.has(pageNum);
           const imageData = isLoaded ? getPageImage(pageNum, scale) : null;
-
-          if (!shouldRender) {
-            // Placeholder for virtualization
-            return (
-              <div
-                key={pageNum}
-                style={{
-                  height: `${THUMBNAIL_HEIGHT - 8}px`,
-                  minHeight: `${THUMBNAIL_HEIGHT - 8}px`,
-                }}
-              />
-            );
-          }
+          const topOffset = (pageNum - 1) * THUMBNAIL_HEIGHT;
 
           return (
             <div
@@ -179,17 +219,18 @@ export function Sidebar({
                 }
               }}
               className={cn(
-                "flex flex-col items-center cursor-pointer rounded border-2 p-1 transition-colors bg-white hover:bg-accent",
+                "absolute left-0 right-0 flex items-center gap-3 cursor-pointer px-3 py-2 transition-colors border-l-4",
                 isCurrentPage
-                  ? "border-primary ring-2 ring-primary"
-                  : "border-transparent",
+                  ? "bg-accent border-l-primary"
+                  : "border-l-transparent hover:bg-accent/50",
               )}
               onClick={() => onPageSelect(pageNum)}
               style={{
-                minHeight: `${THUMBNAIL_HEIGHT - 8}px`,
+                top: `${topOffset}px`,
+                height: `${THUMBNAIL_HEIGHT}px`,
               }}
             >
-              <div className="relative w-full flex items-center justify-center flex-1 bg-muted/20">
+              <div className="relative w-12 h-16 flex-shrink-0 flex items-center justify-center bg-muted border border-border rounded">
                 {imageData ? (
                   <img
                     src={`data:image/png;base64,${imageData}`}
@@ -199,12 +240,12 @@ export function Sidebar({
                   />
                 ) : (
                   <div className="flex items-center justify-center h-full">
-                    <div className="animate-spin rounded-full h-4 w-4 border-b-2 border-primary"></div>
+                    <div className="animate-spin rounded-full h-3 w-3 border-b-2 border-primary"></div>
                   </div>
                 )}
               </div>
-              <div className="text-xs text-center text-muted-foreground mt-1">
-                {pageNum}
+              <div className="flex-1 text-sm font-medium text-foreground">
+                Page {pageNum}
               </div>
             </div>
           );
