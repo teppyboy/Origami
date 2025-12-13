@@ -190,7 +190,7 @@ function App() {
       unlisten = await appWindow.onDragDropEvent((event) => {
         console.log("[App] Drag drop event:", event);
 
-        if (event.payload.type === "hover") {
+        if (event.payload.type === "enter") {
           console.log("[App] File hover detected");
           setIsDragging(true);
         } else if (event.payload.type === "drop") {
@@ -231,9 +231,6 @@ function App() {
           }
         } else if (event.payload.type === "leave") {
           console.log("[App] Drag leave");
-          setIsDragging(false);
-        } else if (event.payload.type === "cancel") {
-          console.log("[App] Drag cancelled");
           setIsDragging(false);
         }
       });
